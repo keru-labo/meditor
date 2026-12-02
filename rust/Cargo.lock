@@ -2777,6 +2777,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "meditor-ui"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "hound",
+ "image",
+ "meditor-core",
+ "meditord",
+ "serde",
+ "serde_json",
+ "slint",
+ "slint-build",
+ "tempfile",
+]
+
+[[package]]
 name = "meditord"
 version = "0.1.0"
 dependencies = [
