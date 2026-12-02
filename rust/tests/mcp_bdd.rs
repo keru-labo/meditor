@@ -1,26 +1,33 @@
-//! Runs the mcp-editing Gherkin feature against the meditor-core proposal and review APIs.
+//! Runs the mcp-editing Gherkin feature against `meditor-core` and `meditord`.
 
 use anyhow::{Context, Result, bail, ensure};
 use gherkin::{Feature, GherkinEnv, Scenario, Step, StepType};
-use meditor_playback::{
+use meditor_core::{
+    export::ffmpeg_on_path,
     history::Edit,
     human_review::{AcceptOutcome, HumanReviewController},
-    project::{Caption, Project, SECOND},
+    project::{Caption, ClipRange, Project, SECOND, Track},
     proposal::{
-        AnnotationId, AnnotationStatus, AnnotationTarget, EditingSession, McpProposalService,
-        ProposalError, ProposalId, ProposalStatus, ProposeEditsRequest, RevisionNumber,
-        VerificationCheckResult, VerificationStatus,
+        AnnotationId, AnnotationStatus, AnnotationTarget, DataDisclosurePolicy, EditingSession,
+        McpProposalService, ProposalError, ProposalId, ProposalStatus, ProposeEditsRequest,
+        RevisionNumber, VerificationCheckResult, VerificationStatus, linear_gain_to_db,
     },
 };
+use meditord::{LoadedDaemonSession, tools::ToolCallOutput};
 use regex::Regex;
-use serde_json::json;
-use std::collections::BTreeMap;
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    process::{Command, Stdio},
+};
+use tempfile::TempDir;
 
 const FEATURE: &str = "docs/features/mcp-editing.feature";
 const DURATION: i64 = 60 * SECOND;
 const SUBTITLE_ID: &str = "sub_104";
 
-const PLANNED: [(&str, usize); 8] = [
+const PLANNED: [(&str, usize); 5] = [
     (
         "プレビューの字幕注釈から発話立ち上がりを計測して修正提案を確定する",
         1,
@@ -29,22 +36,10 @@ const PLANNED: [(&str, usize); 8] = [
         "波形区間選択の注釈から音割れを計測してゲイン調整を検証する",
         1,
     ),
-    (
-        "目標 LUFS に合わせて音量をノーマライズし再計測で一致を確認する",
-        1,
-    ),
     ("微調整バーで字幕の表示時刻を直接操作して作業履歴に残す", 2),
     (
         "外部エージェントが MCP 経由で実況動画の構成と処理を編集提案する",
         4,
-    ),
-    (
-        "編集提案に含まれる操作の一部が検証に失敗した場合は編集版を変更しない",
-        1,
-    ),
-    (
-        "未許可のデータ種別に対する知覚ツール呼び出しを POLICY_DENIED で遮断する",
-        1,
     ),
     (
         "文字起こし・話者識別と音声分離を PC 内で実行し生メディアを外部へ送らない",
@@ -109,8 +104,8 @@ fn mcp_bdd() -> Result<()> {
         "unexpected @planned scenarios: {planned:?}"
     );
     ensure!(
-        executed == 3,
-        "expected 3 executable mcp-editing scenarios, executed {executed}"
+        executed == 6,
+        "expected 6 executable mcp-editing scenarios, executed {executed}"
     );
     Ok(())
 }
@@ -173,6 +168,99 @@ fn sample_session(caption_text: &str) -> Result<EditingSession> {
     Ok(EditingSession::new(project, DURATION))
 }
 
+fn create_media_daemon_session(
+    with_two_tracks: bool,
+    with_clip: bool,
+    policy: DataDisclosurePolicy,
+) -> Result<(TempDir, LoadedDaemonSession)> {
+    let dir = tempfile::tempdir()?;
+    let video_path = dir.path().join("bdd_video.mp4");
+    let status = Command::new(ffmpeg_on_path()?)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=4:size=320x180:rate=30",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(&video_path)
+        .stdin(Stdio::null())
+        .status()?;
+    ensure!(status.success(), "failed to synthesize BDD test video");
+
+    let write_tone = |path: &Path, freq: f64, amplitude: f64| -> Result<()> {
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(path, spec)?;
+        for frame in 0..(4 * 48_000) {
+            let t = frame as f64 / 48_000.0;
+            let sample = ((2.0 * std::f64::consts::PI * freq * t).sin() * amplitude)
+                .clamp(-32_767.0, 32_767.0)
+                .round() as i16;
+            writer.write_sample(sample)?;
+            writer.write_sample(sample)?;
+        }
+        writer.finalize()?;
+        Ok(())
+    };
+
+    let voice_path = dir.path().join("voice.wav");
+    write_tone(&voice_path, 440.0, 20_000.0)?;
+    let mut tracks = vec![Track {
+        path: voice_path,
+        name: "track_voice_a".into(),
+        offset_us: 0,
+        gain: 1.0,
+    }];
+    if with_two_tracks {
+        let game_path = dir.path().join("game.wav");
+        write_tone(&game_path, 220.0, 12_000.0)?;
+        tracks.push(Track {
+            path: game_path,
+            name: "track_game".into(),
+            offset_us: 0,
+            gain: 1.0,
+        });
+    }
+
+    let mut project = Project::new(video_path, tracks)?;
+    if with_clip {
+        project.set_clip(
+            ClipRange {
+                source_start_us: 0,
+                source_end_us: 4 * SECOND,
+            },
+            4 * SECOND,
+        )?;
+    }
+    let project_path = dir.path().join("bdd_project.json");
+    project.save(&project_path)?;
+    let daemon = LoadedDaemonSession::open(&project_path, Some("bdd_proj".into()), policy)?;
+    Ok((dir, daemon))
+}
+
+fn parse_tool_json(output: &ToolCallOutput) -> Result<Value> {
+    let text = output
+        .content
+        .iter()
+        .rev()
+        .find(|block| block["type"] == "text")
+        .and_then(|block| block["text"].as_str())
+        .context("tool output missing text block")?;
+    Ok(serde_json::from_str(text)?)
+}
+
 fn stage_verified_caption_proposal(
     session: &mut EditingSession,
     new_text: &str,
@@ -230,11 +318,18 @@ fn run_case(steps: &[&Step], case: &Case<'_>, placeholder: &Regex) -> Result<()>
     );
 
     let mut session: Option<EditingSession> = None;
+    let mut _temp_dir: Option<TempDir> = None;
+    let mut daemon: Option<LoadedDaemonSession> = None;
     let mut proposal_id: Option<ProposalId> = None;
+    let mut evidence_id: Option<String> = None;
     let mut last_error: Option<ProposalError> = None;
+    let mut last_tool_output: Option<ToolCallOutput> = None;
+    let mut last_verify_json: Option<Value> = None;
     let mut accept_outcome: Option<AcceptOutcome> = None;
     let mut mcp_tools: Option<&'static [&'static str]> = None;
     let mut last_annotation_id: Option<AnnotationId> = None;
+    let mut target_lufs: f64 = -14.0;
+    let mut max_true_peak_dbtp: f64 = -1.0;
 
     for step in steps {
         ensure!(
@@ -256,6 +351,238 @@ fn run_case(steps: &[&Step], case: &Case<'_>, placeholder: &Regex) -> Result<()>
         );
 
         match text.as_ref() {
+            "ゲーム音と話者音声を含むプロジェクトがあり、ミックス全体の統合ラウドネスが目標の -14 LUFS から外れている" =>
+            {
+                let (dir, d) =
+                    create_media_daemon_session(true, false, DataDisclosurePolicy::default())?;
+                _temp_dir = Some(dir);
+                daemon = Some(d);
+            }
+            "制作者が外部 AI エージェントへ目標 -14 LUFS・トゥルーピーク上限 -1.0 dBTP への音量ノーマライズを依頼する" =>
+            {
+                target_lufs = -14.0;
+                max_true_peak_dbtp = -1.0;
+            }
+            "外部 AI エージェントが知覚ツールで対象区間の LUFS とトゥルーピークを計測し、ゲイン調整の編集提案を作成する" =>
+            {
+                let d = daemon.as_mut().context("daemon not initialized")?;
+                let state =
+                    parse_tool_json(&d.handle_mcp_tool_call("inspect_project_state", &json!({})))?;
+                let digest = state["state_digest"].as_str().unwrap().to_owned();
+                let loud = parse_tool_json(&d.handle_mcp_tool_call(
+                    "measure_audio_loudness",
+                    &json!({
+                        "target": { "kind": "committed" },
+                        "time_basis": "timeline",
+                        "range_us": [0, 4 * SECOND],
+                        "scope": "mix"
+                    }),
+                ))?;
+                let current_lufs = loud["measurements"]["mix"]["integrated_lufs"]
+                    .as_f64()
+                    .context("missing integrated_lufs")?;
+                ensure!(
+                    (current_lufs - target_lufs).abs() > 1.5,
+                    "initial mix must start off target -14 LUFS, got {current_lufs}"
+                );
+                let delta_db = target_lufs - current_lufs;
+                let voice_db = linear_gain_to_db(d.session.project().audio[0].gain) + delta_db;
+                let game_db = linear_gain_to_db(d.session.project().audio[1].gain) + delta_db;
+                let out = d.handle_mcp_tool_call(
+                    "propose_edits",
+                    &json!({
+                        "base_revision": 1,
+                        "expected_digests": { "timeline": digest },
+                        "summary": "目標 -14 LUFS へ音量ノーマライズ",
+                        "rationale": format!("現行 {current_lufs:.2} LUFS から {delta_db:.2} dB 調整"),
+                        "operations": [
+                            { "op": "audio.set_track_gain", "track_id": "track_voice_a", "gain_db": voice_db },
+                            { "op": "audio.set_track_gain", "track_id": "track_game", "gain_db": game_db }
+                        ]
+                    }),
+                );
+                ensure!(!out.is_error, "propose_edits failed: {:?}", out.content);
+                let prop = parse_tool_json(&out)?;
+                proposal_id = Some(ProposalId(prop["proposal_id"].as_str().unwrap().to_owned()));
+            }
+            "外部 AI エージェントが確認ツールで提案版を再計測する" => {
+                let d = daemon.as_mut().context("daemon not initialized")?;
+                let pid = proposal_id.as_ref().context("proposal not created")?;
+                let out = d.handle_mcp_tool_call(
+                    "verify_proposal",
+                    &json!({
+                        "proposal_id": pid.0,
+                        "checks": [
+                            {
+                                "kind": "loudness_target",
+                                "range_us": [0, 4 * SECOND],
+                                "scope": "mix",
+                                "target_integrated_lufs": target_lufs,
+                                "tolerance_lu": 1.5,
+                                "max_true_peak_dbtp": max_true_peak_dbtp
+                            }
+                        ]
+                    }),
+                );
+                ensure!(!out.is_error, "verify_proposal failed: {:?}", out.content);
+                let verified = parse_tool_json(&out)?;
+                evidence_id = verified["evidence_id"].as_str().map(ToOwned::to_owned);
+                last_verify_json = Some(verified);
+            }
+            "再計測後の統合ラウドネスが目標 -14 LUFS の許容範囲内に収まり、トゥルーピークが -1.0 dBTP 以下である確認証跡が得られる" =>
+            {
+                let verified = last_verify_json.as_ref().context("verify result missing")?;
+                ensure!(
+                    verified["overall_status"] == "pass",
+                    "expected PASS verification evidence, got {verified}"
+                );
+                let after = &verified["results"][0]["after"];
+                let after_lufs = after["integrated_lufs"].as_f64().unwrap();
+                let after_tp = after["true_peak_dbtp"].as_f64().unwrap();
+                ensure!(
+                    (after_lufs - target_lufs).abs() <= 1.5,
+                    "after integrated_lufs {after_lufs} outside -14 +/- 1.5 LU"
+                );
+                ensure!(
+                    after_tp <= max_true_peak_dbtp,
+                    "after true_peak_dbtp {after_tp} exceeded -1.0 dBTP"
+                );
+            }
+            "確認証跡付きの編集提案がチェック用 UI のレビュー待ちへ提出される" =>
+            {
+                let d = daemon.as_mut().context("daemon not initialized")?;
+                let pid = proposal_id.as_ref().context("proposal not created")?;
+                let ev = evidence_id.as_ref().context("evidence_id missing")?;
+                let submitted = d.handle_mcp_tool_call(
+                    "submit_proposal_for_review",
+                    &json!({
+                        "proposal_id": pid.0,
+                        "evidence_id": ev,
+                        "review_note": "目標 -14 LUFS へノーマライズ済み"
+                    }),
+                );
+                ensure!(
+                    !submitted.is_error,
+                    "submit failed: {:?}",
+                    submitted.content
+                );
+                let status = parse_tool_json(
+                    &d.handle_mcp_tool_call("get_review_status", &json!({ "proposal_id": pid.0 })),
+                )?;
+                ensure!(
+                    status["status"] == "pending_review",
+                    "expected pending_review, got {status}"
+                );
+            }
+            "確定済みの編集版にクリップと話者音声トラックがある" => {
+                let (dir, d) =
+                    create_media_daemon_session(false, true, DataDisclosurePolicy::default())?;
+                _temp_dir = Some(dir);
+                daemon = Some(d);
+            }
+            "外部 AI エージェントが有効なカット操作と範囲外の無効な音量設定をひとつの編集提案として送信する" =>
+            {
+                let d = daemon.as_mut().context("daemon not initialized")?;
+                let digest = d.session.revision().state_digest.0.clone();
+                let out = d.handle_mcp_tool_call(
+                    "propose_edits",
+                    &json!({
+                        "base_revision": 1,
+                        "expected_digests": { "timeline": digest },
+                        "summary": "有効カット＋範囲外ゲイン",
+                        "operations": [
+                            { "op": "clip.set_range", "source_start_us": SECOND, "source_end_us": 3 * SECOND },
+                            { "op": "audio.set_track_gain", "track_id": "track_voice_a", "gain_db": 99.0 }
+                        ]
+                    }),
+                );
+                last_tool_output = Some(out);
+            }
+            "検証失敗として VALIDATION_FAILED と失敗した操作の理由が返される" =>
+            {
+                let out = last_tool_output.as_ref().context("expected tool output")?;
+                ensure!(out.is_error, "expected VALIDATION_FAILED error output");
+                let err_json = parse_tool_json(out)?;
+                ensure!(
+                    err_json["error"]["code"] == "VALIDATION_FAILED",
+                    "expected VALIDATION_FAILED, got {err_json}"
+                );
+                ensure!(
+                    err_json["error"]["operation_index"] == 1,
+                    "expected operation_index 1, got {err_json}"
+                );
+                ensure!(
+                    !err_json["error"]["message"]
+                        .as_str()
+                        .unwrap_or("")
+                        .is_empty(),
+                    "error message must describe failure reason"
+                );
+            }
+            "カットも音量も変更されず、確定済みの編集版が保持される" => {
+                let d = daemon.as_ref().context("daemon not initialized")?;
+                ensure!(
+                    d.session.revision().number == RevisionNumber(1),
+                    "revision must stay 1"
+                );
+                ensure!(
+                    d.session.project().clip
+                        == Some(ClipRange {
+                            source_start_us: 0,
+                            source_end_us: 4 * SECOND
+                        }),
+                    "clip range must stay unchanged"
+                );
+                ensure!(
+                    (d.session.project().audio[0].gain - 1.0).abs() < 1e-9,
+                    "track gain must stay 1.0"
+                );
+                ensure!(
+                    d.session.proposals().is_empty(),
+                    "no partial proposal may be staged"
+                );
+            }
+            "プロジェクトのデータ開示ポリシーで映像フレーム画像の外部開示が許可されていない" =>
+            {
+                let policy = DataDisclosurePolicy {
+                    allow_video_frames: false,
+                    ..DataDisclosurePolicy::default()
+                };
+                let (dir, d) = create_media_daemon_session(false, false, policy)?;
+                _temp_dir = Some(dir);
+                daemon = Some(d);
+            }
+            "外部 AI エージェントが知覚ツールで映像フレームの取得を呼び出す" =>
+            {
+                let d = daemon.as_mut().context("daemon not initialized")?;
+                let out = d.handle_mcp_tool_call(
+                    "inspect_video_frame",
+                    &json!({ "timestamps_us": [SECOND] }),
+                );
+                last_tool_output = Some(out);
+            }
+            "MCP 層が POLICY_DENIED で呼び出しを遮断する" => {
+                let out = last_tool_output.as_ref().context("expected tool output")?;
+                ensure!(out.is_error, "expected POLICY_DENIED error output");
+                let err_json = parse_tool_json(out)?;
+                ensure!(
+                    err_json["error"]["code"] == "POLICY_DENIED",
+                    "expected POLICY_DENIED, got {err_json}"
+                );
+            }
+            "映像フレーム画像は返却されず、プロジェクトの編集版も変わらない" =>
+            {
+                let out = last_tool_output.as_ref().context("expected tool output")?;
+                ensure!(
+                    !out.content.iter().any(|block| block["type"] == "image"),
+                    "POLICY_DENIED must not return any image block"
+                );
+                let d = daemon.as_ref().context("daemon not initialized")?;
+                ensure!(
+                    d.session.revision().number == RevisionNumber(1),
+                    "revision must remain 1"
+                );
+            }
             "編集版 1 に字幕「ボス戦」があるプロジェクトがある" => {
                 let s = sample_session("ボス戦")?;
                 ensure!(
