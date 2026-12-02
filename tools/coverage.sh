@@ -16,9 +16,9 @@ SDL_AUDIODRIVER=dummy xvfb-run -a timeout 55s \
     cargo llvm-cov run --locked --bin meditor --no-report -- --smoke-test "$fixture_dir/fixture.json"
 
 report_scope='(^|/)(tests/|bin/meditor-fixture\.rs$)'
-cargo llvm-cov report --ignore-filename-regex "$report_scope" \
+cargo llvm-cov report --workspace --ignore-filename-regex "$report_scope" \
     --json --summary-only --output-path "$report_dir/coverage.json"
-cargo llvm-cov report --ignore-filename-regex "$report_scope" \
+cargo llvm-cov report --workspace --ignore-filename-regex "$report_scope" \
     --lcov --output-path "$report_dir/lcov.info"
 
 line_counts=$(jq -ce '
