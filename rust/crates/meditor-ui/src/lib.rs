@@ -4,5 +4,6 @@
 #![forbid(unsafe_code)]
 
 pub mod client;
+pub mod controller;
 pub mod frame;
 pub mod model;
