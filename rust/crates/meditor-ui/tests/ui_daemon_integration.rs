@@ -1,6 +1,3 @@
-//! End-to-end integration tests exercising `meditor-ui` (controller + real `--smoke-test` binary)
-//! against a live `meditord` daemon and real FFmpeg-generated video/audio fixtures.
-
 #![cfg(unix)]
 
 use anyhow::{Context, Result, ensure};
@@ -98,7 +95,6 @@ fn create_ui_fixture(dir: &Path) -> Result<PathBuf> {
         .status()?;
     ensure!(status.success(), "ffmpeg failed to generate fixture video");
 
-    // 5s stereo 48kHz WAV: silence [0..1.5s), speech burst with clipping peak [1.5..3.5s), silence [3.5..5.0s).
     let wav_path = dir.join("voice_a.wav");
     let spec = hound::WavSpec {
         channels: 2,
@@ -132,7 +128,7 @@ fn create_ui_fixture(dir: &Path) -> Result<PathBuf> {
             path: wav_path,
             name: "track_voice_a".into(),
             offset_us: 0,
-            gain: 1.5, // +3.52 dB -> clips during loud burst
+            gain: 1.5, // +3.52 dB so the burst clips.
         }],
     )?;
     project.captions.push(Caption {
@@ -187,7 +183,6 @@ fn ui_full_annotation_proposal_review_and_accept_flow() -> Result<()> {
     )));
     ui.refresh_all()?;
 
-    // Item 1 & 2: header state + decoded JPEG frame + stepping
     assert_eq!(ui.state().project_id, "boss_fight");
     assert_eq!(ui.state().revision, 1);
     assert_eq!(ui.state().pending_proposal_count(), 0);
@@ -201,7 +196,6 @@ fn ui_full_annotation_proposal_review_and_accept_flow() -> Result<()> {
         "expected clipping ticks from measure_audio_loudness"
     );
 
-    // Item 3 & 4: subtitle click selection -> auto onset_delta_us -> add_annotation + copyable request text
     ui.select_subtitle("sub_104")?;
     let onset_delta = match ui.state().annotation_context.as_ref().unwrap() {
         AttachedContextView::Subtitle(sub) => {
@@ -220,7 +214,6 @@ fn ui_full_annotation_proposal_review_and_accept_flow() -> Result<()> {
     assert!(ui.state().last_request_context_text.contains(&ann_sub_id));
     assert!(ui.state().last_request_context_text.contains("sub_104"));
 
-    // Item 3 & 4: waveform range drag selection -> auto LUFS/True Peak/clipping -> add_annotation
     ui.select_waveform_span("track_voice_a", 1_500_000, 3_200_000)?;
     match ui.state().annotation_context.as_ref().unwrap() {
         AttachedContextView::WaveformSpan(wave) => {
@@ -237,7 +230,6 @@ fn ui_full_annotation_proposal_review_and_accept_flow() -> Result<()> {
     let ann_wave_id = ui.submit_annotation("この部分の声が割れている")?;
     assert_eq!(ui.state().open_annotation_count(), 2);
 
-    // External agent reads annotations via MCP, proposes fixes, verifies PASS, submits for review
     let read_anns = call_mcp_json(
         &socket_path,
         "read_annotations",
@@ -299,7 +291,6 @@ fn ui_full_annotation_proposal_review_and_accept_flow() -> Result<()> {
         }),
     )?;
 
-    // Item 5: UI loads pending proposal with diffs + PASS badge, compares before/after at same playhead, accepts
     ui.refresh_all()?;
     assert_eq!(ui.state().pending_proposal_count(), 1);
     let selected_prop = ui.state().selected_proposal().context("missing proposal")?;
@@ -313,7 +304,7 @@ fn ui_full_annotation_proposal_review_and_accept_flow() -> Result<()> {
         "expected formatted before->after numeric diffs"
     );
 
-    // Seek to 1.35s: active in committed (1.20-3.50s), inactive in proposal (1.50-3.50s)
+    // At 1.35s the subtitle is active in committed (1.20-3.50s) and inactive in the proposal (1.50-3.50s).
     ui.seek_to(1_350_000)?;
     assert_eq!(
         ui.state().active_caption_text,
@@ -327,7 +318,6 @@ fn ui_full_annotation_proposal_review_and_accept_flow() -> Result<()> {
     assert_eq!(ui.state().playhead_us, 1_350_000);
     assert!(ui.state().active_caption_text.is_empty());
 
-    // Jump to change target timestamp (1.50s) -> active in proposal
     let target_ts = ui.state().selected_proposal().unwrap().changes[0].target_timestamp_us;
     ui.jump_to_change(target_ts)?;
     assert_eq!(ui.state().playhead_us, 1_500_000);
@@ -336,7 +326,6 @@ fn ui_full_annotation_proposal_review_and_accept_flow() -> Result<()> {
         "ここ絶対避けられないやつだ！"
     );
 
-    // Accept proposal -> committed revision advances to 2 and annotations resolve
     let new_rev = ui.accept_selected_proposal()?;
     assert_eq!(new_rev, 2);
     assert_eq!(ui.state().revision, 2);
@@ -361,7 +350,6 @@ fn ui_fine_adjust_direct_edits_reject_reannotate_and_stale_reference() -> Result
     )));
     ui.refresh_all()?;
 
-    // Stage + verify + submit proposal 1 on rev 1
     let stage_proposal = |summary: &str, text: &str| -> Result<String> {
         let proj_state = call_mcp_json(&socket_path, "inspect_project_state", json!({}))?;
         let digest = proj_state["state_digest"].as_str().unwrap().to_owned();
@@ -395,17 +383,14 @@ fn ui_fine_adjust_direct_edits_reject_reannotate_and_stale_reference() -> Result
     ui.refresh_all()?;
     assert_eq!(ui.state().pending_proposal_count(), 1);
 
-    // Reject with refocus -> switches to Annotations tab without modifying committed revision
     ui.reject_selected_proposal("言い回しを変えたい", true)?;
     assert_eq!(ui.state().active_right_tab, RightTab::Annotations);
     assert_eq!(ui.state().revision, 1);
 
-    // Stage proposal 2 on rev 1, then human applies fine-adjust edits -> rev advances -> proposal 2 becomes STALE_REFERENCE
     let _prop2 = stage_proposal("案2", "案2テキスト")?;
     ui.refresh_all()?;
     assert_eq!(ui.state().pending_proposal_count(), 1);
 
-    // Item 6: Subtitle ±0.10s / ±0.05s nudges and text edit
     ui.select_subtitle("sub_104")?;
     let rev2 = ui.nudge_selected_caption(100_000, 0)?;
     assert_eq!(rev2, 2);
@@ -420,14 +405,12 @@ fn ui_fine_adjust_direct_edits_reject_reannotate_and_stale_reference() -> Result
     assert_eq!(rev4, 4);
     assert_eq!(ui.state().captions[0].text, "人手で微調整した字幕");
 
-    // Item 6: Audio track ±0.5 dB gain nudge
     ui.select_waveform_span("track_voice_a", 1_500_000, 2_500_000)?;
     let before_db = ui.state().tracks[0].gain_db;
     let rev5 = ui.nudge_selected_track_gain(-0.5)?;
     assert_eq!(rev5, 5);
     assert!((ui.state().tracks[0].gain_db - (before_db - 0.5)).abs() < 0.05);
 
-    // Attempting to accept prop2 (based on Rev 1) fails with STALE_REFERENCE and preserves Rev 5
     let err = ui.accept_selected_proposal().unwrap_err();
     assert!(
         err.to_string().contains("STALE_REFERENCE"),
@@ -470,7 +453,6 @@ fn meditor_ui_smoke_test_binary_exits_zero_and_fails_on_missing_project() -> Res
         "unexpected smoke output: {stdout}"
     );
 
-    // Missing project must exit non-zero cleanly
     let missing_socket = dir.path().join("smoke_missing.sock");
     let fail_out = Command::new(env!("CARGO_BIN_EXE_meditor-ui"))
         .arg("--smoke-test")

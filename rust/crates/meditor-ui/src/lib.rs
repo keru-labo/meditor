@@ -1,5 +1,4 @@
-//! `meditor-ui` — thin check, annotation, proposal review, and fine-adjust UI
-//! connected to `meditord` over local IPC (DESIGN.md §4).
+//! Check, annotation, proposal review, and fine-adjust UI connected to `meditord` over local IPC (DESIGN.md §4).
 
 #![forbid(unsafe_code)]
 

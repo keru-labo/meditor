@@ -1,5 +1,5 @@
-//! Stateful UI controller orchestrating `DaemonClient` RPCs and `UiState` transitions.
-//! Completely independent of Slint so every workflow is unit-testable headlessly.
+//! UI controller coordinating `DaemonClient` RPCs and `UiState` transitions.
+//! Kept independent of Slint so workflows can be unit-tested headlessly.
 
 use crate::{
     client::{DaemonClient, DaemonTransport},
@@ -52,8 +52,6 @@ impl<T: DaemonTransport> UiController<T> {
         &self.client
     }
 
-    /// Loads project metadata, proposals, open annotations, subtitles, waveforms,
-    /// clipping ticks, and the current preview frame from `meditord`.
     pub fn refresh_all(&mut self) -> Result<()> {
         let project = match self.client.inspect_project_state() {
             Ok(p) => p,
@@ -273,7 +271,6 @@ impl<T: DaemonTransport> UiController<T> {
         Ok(true)
     }
 
-    /// One-click toggle between committed revision and the selected proposal at the same playhead.
     pub fn toggle_compare_proposal(&mut self) -> Result<()> {
         match &self.state.preview_target {
             PreviewTarget::Committed => {
@@ -294,17 +291,6 @@ impl<T: DaemonTransport> UiController<T> {
         Ok(())
     }
 
-    pub fn set_preview_target(&mut self, target: PreviewTarget) -> Result<()> {
-        if self.state.preview_target == target {
-            return Ok(());
-        }
-        self.state.preview_target = target;
-        self.reload_timeline_window()?;
-        self.fetch_current_frame()?;
-        Ok(())
-    }
-
-    /// Selects a subtitle and automatically fetches speech onset alignment context.
     pub fn select_subtitle(&mut self, subtitle_id: &str) -> Result<()> {
         let caption = self
             .state
@@ -371,7 +357,6 @@ impl<T: DaemonTransport> UiController<T> {
         Ok(())
     }
 
-    /// Selects a waveform span on `track_id` and automatically measures in-range LUFS / True Peak / clipping.
     pub fn select_waveform_span(
         &mut self,
         track_id: &str,
@@ -424,8 +409,6 @@ impl<T: DaemonTransport> UiController<T> {
         Ok(())
     }
 
-    /// Submits an annotation via `human.add_annotation` with the auto-attached context
-    /// and builds the structured copyable request text.
     pub fn submit_annotation(&mut self, comment: &str) -> Result<String> {
         let trimmed = comment.trim();
         if trimmed.is_empty() {
@@ -1056,17 +1039,14 @@ mod tests {
         let mut ctrl = UiController::new(DaemonClient::new(transport));
         ctrl.refresh_all().unwrap();
 
-        // Jump to change seeks playhead.
         ctrl.jump_to_change(1_500_000).unwrap();
         assert_eq!(ctrl.state().playhead_us, 1_500_000);
 
-        // Reject with refocus switches to Annotations tab.
         ctrl.reject_selected_proposal("もう少し遅らせて", true)
             .unwrap();
         assert_eq!(ctrl.state().active_right_tab, RightTab::Annotations);
         assert_eq!(ctrl.state().pending_proposal_count(), 0);
 
-        // Fine-adjust subtitle timing, text, and audio track gain.
         ctrl.select_subtitle("sub_104").unwrap();
         let rev = ctrl.nudge_selected_caption(100_000, 0).unwrap();
         assert_eq!(rev, 2);

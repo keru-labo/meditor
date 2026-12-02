@@ -871,7 +871,6 @@ mod tests {
             LoadedDaemonSession::open(&project_path, None, DataDisclosurePolicy::default())?;
         let mut handle = spawn_daemon(state, socket_path.clone())?;
 
-        // Verify MCP tools still exclude human.* and accept.
         let tools_resp = call_unix_rpc(&socket_path, "mcp.tools.list", json!({}))?;
         let tools = tools_resp.result.unwrap()["tools"]
             .as_array()
@@ -882,7 +881,6 @@ mod tests {
             name.contains("accept") || name.starts_with("human.")
         }));
 
-        // Inspect state + timeline window to confirm row index is returned.
         let state_resp = call_unix_rpc(
             &socket_path,
             "mcp.tools.call",
@@ -907,7 +905,6 @@ mod tests {
         )?;
         assert_eq!(window_json["subtitles"][0]["row"], 0);
 
-        // Add an annotation, stage + verify + submit a proposal.
         let ann_resp = call_unix_rpc(
             &socket_path,
             "human.add_annotation",

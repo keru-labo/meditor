@@ -77,10 +77,6 @@ impl UnixDaemonTransport {
     pub fn new(socket_path: PathBuf) -> Self {
         Self { socket_path }
     }
-
-    pub fn socket_path(&self) -> &Path {
-        &self.socket_path
-    }
 }
 
 impl DaemonTransport for UnixDaemonTransport {
@@ -95,8 +91,7 @@ impl DaemonTransport for UnixDaemonTransport {
     }
 }
 
-/// Connects to an already-running `meditord` or spawns a headless `meditord`
-/// mirroring `meditor-mcp`'s auto-spawn behavior.
+/// Returns `Ok(Some(child))` if this call spawned `meditord`, or `Ok(None)` if it was already running.
 #[cfg(unix)]
 pub fn ensure_daemon_running(config: &DaemonConfig) -> Result<Option<Child>> {
     if call_unix_rpc(&config.socket_path, "daemon.ping", json!({})).is_ok() {
@@ -182,14 +177,6 @@ impl TargetSpec {
             Self::Proposal(id) => json!({ "kind": "proposal", "proposal_id": id }),
         }
     }
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct DaemonPingDto {
-    pub ok: bool,
-    pub pid: u32,
-    pub project_id: String,
-    pub revision: u64,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -444,14 +431,6 @@ pub struct ProposalListDto {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-pub struct ReviewStatusDto {
-    pub proposal_id: String,
-    pub status: ProposalStatus,
-    #[serde(default)]
-    pub committed_revision: Option<u64>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
 pub struct CreatedAnnotationDto {
     pub annotation_id: String,
     pub base_revision: u64,
@@ -491,10 +470,6 @@ pub struct DaemonClient<T: DaemonTransport> {
 impl<T: DaemonTransport> DaemonClient<T> {
     pub fn new(transport: T) -> Self {
         Self { transport }
-    }
-
-    pub fn transport(&self) -> &T {
-        &self.transport
     }
 
     fn call_rpc(&self, method: &str, params: Value) -> Result<Value> {
@@ -555,11 +530,6 @@ impl<T: DaemonTransport> DaemonClient<T> {
             bail!("{code}: {msg}");
         }
         Ok(parsed)
-    }
-
-    pub fn ping(&self) -> Result<DaemonPingDto> {
-        let val = self.call_rpc("daemon.ping", json!({}))?;
-        Ok(serde_json::from_value(val)?)
     }
 
     pub fn inspect_project_state(&self) -> Result<ProjectStateDto> {
@@ -711,12 +681,6 @@ impl<T: DaemonTransport> DaemonClient<T> {
     pub fn read_annotations(&self, only_open: bool) -> Result<AnnotationsListDto> {
         let status = if only_open { "open" } else { "all" };
         let val = self.call_tool_json("read_annotations", json!({ "status": status }))?;
-        Ok(serde_json::from_value(val)?)
-    }
-
-    pub fn get_review_status(&self, proposal_id: &str) -> Result<ReviewStatusDto> {
-        let val =
-            self.call_tool_json("get_review_status", json!({ "proposal_id": proposal_id }))?;
         Ok(serde_json::from_value(val)?)
     }
 

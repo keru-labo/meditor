@@ -1,5 +1,3 @@
-//! `meditor-ui` binary entrypoint: thin Slint check & annotation window + `--smoke-test` headless runner.
-
 use anyhow::{Context, Result, bail, ensure};
 use meditor_ui::{
     client::{DaemonClient, DaemonConfig, UnixDaemonTransport, ensure_daemon_running},
@@ -154,7 +152,6 @@ fn sync_window(ui: &CheckWindow, ctrl: &UiController<UnixDaemonTransport>) {
         PreviewTarget::Proposal(id) => format!("提案版 ({id})"),
     }));
 
-    // Subtitle selection band
     let selected_sub_id = match &st.selection {
         Selection::Subtitle { subtitle_id } => Some(subtitle_id.as_str()),
         _ => None,
@@ -176,7 +173,6 @@ fn sync_window(ui: &CheckWindow, ctrl: &UiController<UnixDaemonTransport>) {
         .collect();
     ui.set_subtitle_blocks(ModelRc::new(VecModel::from(sub_blocks)));
 
-    // Waveform bands per track
     let wave_rows: Vec<WaveformTrackRow> = st
         .tracks
         .iter()
@@ -229,13 +225,11 @@ fn sync_window(ui: &CheckWindow, ctrl: &UiController<UnixDaemonTransport>) {
         .collect();
     ui.set_waveform_tracks(ModelRc::new(VecModel::from(wave_rows)));
 
-    // Right panel tab
     ui.set_right_tab(match st.active_right_tab {
         RightTab::Proposals => 0,
         RightTab::Annotations => 1,
     });
 
-    // Proposal review panel
     let prop_rows: Vec<ProposalListRow> = st
         .proposals
         .iter()
@@ -297,7 +291,6 @@ fn sync_window(ui: &CheckWindow, ctrl: &UiController<UnixDaemonTransport>) {
         ui.set_proposal_evidence(ModelRc::new(VecModel::from(Vec::new())));
     }
 
-    // Annotation panel
     ui.set_has_selection(st.annotation_context.is_some());
     let (sel_label, ctx_lines) = match &st.annotation_context {
         Some(ctx @ AttachedContextView::Subtitle(s)) => {
@@ -333,7 +326,6 @@ fn sync_window(ui: &CheckWindow, ctrl: &UiController<UnixDaemonTransport>) {
         .collect();
     ui.set_open_annotations(ModelRc::new(VecModel::from(open_anns)));
 
-    // Fine-adjust bar
     if let Some(cap) = st.selected_caption() {
         ui.set_fine_adjust_mode(1);
         ui.set_fine_adjust_label(SharedString::from(format!("字幕 {}", cap.id)));
@@ -595,7 +587,6 @@ impl Platform for HeadlessSoftwarePlatform {
     }
 }
 
-/// Runs headless `--smoke-test <project.json>` using Slint's software renderer without opening an OS window.
 fn run_smoke_test(config: &DaemonConfig) -> Result<()> {
     let mut spawned = ensure_daemon_running(config)?;
     let transport = UnixDaemonTransport::new(config.socket_path.clone());
@@ -624,7 +615,6 @@ fn run_smoke_test(config: &DaemonConfig) -> Result<()> {
         let ui = CheckWindow::new().map_err(anyhow::Error::msg)?;
         sync_window(&ui, &ctrl);
 
-        // Exercise subtitle selection + automatic onset-delta context assembly.
         if let Some(first_sub_id) = ctrl.state().captions.first().map(|c| c.id.clone()) {
             ctrl.select_subtitle(&first_sub_id)?;
             ensure!(
@@ -641,7 +631,6 @@ fn run_smoke_test(config: &DaemonConfig) -> Result<()> {
             );
         }
 
-        // Exercise waveform selection + automatic LUFS / True Peak / clipping context assembly.
         if let Some(first_track_id) = ctrl.state().tracks.first().map(|t| t.track_id.clone()) {
             let dur = ctrl.state().timeline_duration_us.max(500_000);
             let end = dur.clamp(100_000, 2_500_000);
@@ -655,7 +644,6 @@ fn run_smoke_test(config: &DaemonConfig) -> Result<()> {
             );
         }
 
-        // Exercise ±1 frame stepping and software-backend rendering.
         let before_us = ctrl.state().playhead_us;
         ctrl.step_frame(1)?;
         ensure!(
@@ -723,7 +711,6 @@ fn main() -> Result<()> {
     let ctrl = Rc::new(RefCell::new(initial_ctrl));
     bind_callbacks(&ui, &ctrl);
 
-    // Timer-driven frame stepping for MVP playback (interval derived from project FPS).
     let step_ms = (frame_duration_us(ctrl.borrow().state().fps) / 1_000).clamp(16, 200) as u64;
     let playback_timer = Timer::default();
     {
