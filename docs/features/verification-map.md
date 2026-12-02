@@ -131,7 +131,7 @@
 
 ## 削除・置き換え済みシナリオの記録
 
-内蔵チャットおよび Codex App Server 固定接続を前提としていた `chat-editing.feature` と `ai-connections.feature` は、MCP 駆動・知覚ベース編集への再設計に伴い廃止した。各シナリオの置き換え先と削除理由を以下に記録する。
+内蔵チャットおよび Codex App Server 固定接続を前提としていた `chat-editing.feature` と `ai-connections.feature` は、MCP 駆動・知覚ベース編集への再設計に伴い廃止した。
 
 | 旧ファイル | 旧シナリオ | 処置と理由 |
 | --- | --- | --- |

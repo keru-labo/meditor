@@ -1,17 +1,7 @@
-//! Proposal staging domain types and the MCP-facing proposal service boundary.
+//! Staged edit proposals and the MCP-facing proposal service.
 //!
-//! # Authority boundary
-//!
-//! [`McpProposalService`] is the sole proposal interface intended for a future
-//! `meditor-mcp` layer. By construction, it exposes perception, staging
-//! (`propose_edits`, `update_proposal`, `discard_proposal`), verification
-//! (`record_verification`, `submit_proposal_for_review`), and status queries
-//! (`get_review_status`, `read_annotations`), and intentionally omits any
-//! `accept` or `reject` operation.
-//!
-//! Promoting a proposal into a committed [`Revision`] and [`EditHistory`] entry
-//! exists exclusively in [`crate::human_review::HumanReviewController`], which
-//! only the human check UI may bind to.
+//! [`McpProposalService`] omits accept and reject operations; only
+//! [`crate::human_review::HumanReviewController`] commits a proposal to a [`Revision`].
 
 use crate::{
     history::{Edit, EditHistory, EditTarget},
@@ -22,7 +12,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt};
 
-/// Monotonically increasing committed editing revision number (starts at 1).
+/// Monotonically increasing committed editing revision number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct RevisionNumber(pub u64);
@@ -35,34 +25,29 @@ impl RevisionNumber {
     }
 }
 
-/// Deterministic SHA-256 digest (`"sha256:<hex>"`) of a committed state or element.
+/// SHA-256 digest formatted as `"sha256:<hex>"`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct StateDigest(pub String);
 
-/// Committed editing revision pairing a monotonic number with its full state digest.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Revision {
     pub number: RevisionNumber,
     pub state_digest: StateDigest,
 }
 
-/// Branded identifier for a staged edit proposal.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ProposalId(pub String);
 
-/// Branded identifier for a human review annotation.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct AnnotationId(pub String);
 
-/// Branded identifier for a verification evidence bundle.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct EvidenceId(pub String);
 
-/// Reference freshness expectations checked at proposal creation, update, and accept time.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExpectedDigests {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -74,7 +59,6 @@ pub struct ExpectedDigests {
 }
 
 impl ExpectedDigests {
-    /// Captures digests for the current timeline and the named subtitles/tracks.
     pub fn capture(project: &Project, subtitle_ids: &[&str], track_names: &[&str]) -> Self {
         let mut subtitles = BTreeMap::new();
         for &id in subtitle_ids {
@@ -95,7 +79,6 @@ impl ExpectedDigests {
         }
     }
 
-    /// Returns identifiers of every referenced target whose digest no longer matches `project`.
     pub fn mismatched_targets(&self, project: &Project) -> Vec<String> {
         let mut changed = Vec::new();
         if let Some(expected) = &self.timeline
@@ -136,7 +119,7 @@ struct CanonicalProjectState<'a> {
     audio: &'a [Track],
 }
 
-/// Computes a deterministic digest of the editable project state (excluding saved history archive).
+/// Excludes saved history archive and media paths.
 pub fn compute_state_digest(project: &Project) -> StateDigest {
     let view = CanonicalProjectState {
         clip: project.clip,
@@ -159,7 +142,6 @@ pub fn compute_track_digest(track: &Track) -> StateDigest {
     StateDigest(sha256_prefixed(&encoded))
 }
 
-/// Lifecycle state of a staged [`Proposal`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProposalStatus {
@@ -194,7 +176,6 @@ pub struct VerificationCheckResult {
     pub metrics: BTreeMap<String, f64>,
 }
 
-/// Verification measurements and pass/warn/fail verdict attached to a proposal.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VerificationEvidence {
     pub id: EvidenceId,
@@ -207,7 +188,6 @@ pub struct VerificationEvidence {
     pub review_hotspots_us: Vec<i64>,
 }
 
-/// Target object selected by the human in the check UI when authoring an [`Annotation`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AnnotationTarget {
@@ -237,7 +217,6 @@ pub enum AnnotationStatus {
     Resolved,
 }
 
-/// Human review note with auto-attached settings and observation context.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Annotation {
     pub id: AnnotationId,
@@ -248,7 +227,6 @@ pub struct Annotation {
     pub status: AnnotationStatus,
 }
 
-/// A staged bundle of [`Edit`] operations waiting for verification and human review.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Proposal {
     pub id: ProposalId,
@@ -267,7 +245,6 @@ pub struct Proposal {
     pub committed_revision: Option<RevisionNumber>,
 }
 
-/// Input payload for creating a new staged proposal via [`McpProposalService::propose_edits`].
 #[derive(Clone, Debug)]
 pub struct ProposeEditsRequest {
     pub base_revision: RevisionNumber,
@@ -278,7 +255,6 @@ pub struct ProposeEditsRequest {
     pub operations: Vec<Edit>,
 }
 
-/// Input payload for revising an existing draft proposal via [`McpProposalService::update_proposal`].
 #[derive(Clone, Debug)]
 pub struct UpdateProposalRequest {
     pub proposal_id: ProposalId,
@@ -288,7 +264,7 @@ pub struct UpdateProposalRequest {
     pub operations: Vec<Edit>,
 }
 
-/// Structured domain errors matching DESIGN.md section 2.0 error codes.
+/// Domain errors matching DESIGN.md section 2.0 error codes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProposalError {
     StaleReference {
@@ -363,12 +339,8 @@ impl fmt::Display for ProposalError {
 
 impl std::error::Error for ProposalError {}
 
-/// Single source of truth for an open editing session.
-///
-/// Mutating committed state through proposal acceptance is intentionally not
-/// exposed directly on [`EditingSession`]; callers must go through
-/// [`crate::human_review::HumanReviewController`] for human UI actions or
-/// [`McpProposalService`] for MCP-exposed operations.
+/// Committed mutations are restricted to [`crate::human_review::HumanReviewController`];
+/// staging goes through [`McpProposalService`].
 pub struct EditingSession {
     pub(crate) project: Project,
     pub(crate) duration_us: i64,
@@ -490,8 +462,6 @@ impl EditingSession {
     }
 }
 
-/// Validates every [`Edit`] in `operations` against a scratch clone of `project`.
-/// Never mutates the live project when any operation fails.
 pub(crate) fn validate_operations_atomically(
     project: &Project,
     duration_us: i64,
@@ -516,7 +486,6 @@ pub(crate) fn validate_operations_atomically(
     Ok(staged)
 }
 
-/// Applies a pre-validated edit bundle through the shared [`EditHistory`] pipeline.
 pub(crate) fn apply_edits_via_history(
     project: &mut Project,
     duration_us: i64,
@@ -539,18 +508,14 @@ pub(crate) fn apply_edits_via_history(
     Ok(targets)
 }
 
-/// MCP-facing proposal service bound by `meditor-mcp`.
-///
-/// This type intentionally has NO `accept_proposal`, NO `reject_proposal`, and
-/// NO escape hatch to `&mut EditingSession`, enforcing at compile time that the
-/// MCP layer cannot accept proposals on behalf of a human.
+/// Omits accept/reject methods and `&mut EditingSession` access so `meditor-mcp`
+/// cannot commit proposals at compile time.
 pub struct McpProposalService<'a> {
     session: &'a mut EditingSession,
 }
 
 impl<'a> McpProposalService<'a> {
-    /// Authoritative list of MCP tools exposed to external AI agents.
-    /// Notice that `accept_proposal` is absent by design.
+    /// MCP tools exposed to external agents; `accept_proposal` is omitted by design.
     pub const EXPOSED_TOOLS: &'static [&'static str] = &[
         "inspect_project_state",
         "read_timeline_window",
@@ -596,7 +561,6 @@ impl<'a> McpProposalService<'a> {
             .collect()
     }
 
-    /// Validates reference freshness and all operations atomically, then stages a `Draft` proposal.
     pub fn propose_edits(
         &mut self,
         request: ProposeEditsRequest,
@@ -628,7 +592,6 @@ impl<'a> McpProposalService<'a> {
         Ok(self.session.proposals.last().expect("just pushed proposal"))
     }
 
-    /// Replaces operations of an existing `Draft` proposal after re-checking freshness and validity.
     pub fn update_proposal(
         &mut self,
         request: UpdateProposalRequest,
@@ -657,7 +620,6 @@ impl<'a> McpProposalService<'a> {
         Ok(proposal)
     }
 
-    /// Discards an open (`Draft` or `PendingReview`) proposal without changing committed state.
     pub fn discard_proposal(&mut self, id: &ProposalId) -> Result<&Proposal, ProposalError> {
         let proposal = self.session.proposal_mut(id)?;
         if !proposal.status.is_open() {
@@ -671,7 +633,6 @@ impl<'a> McpProposalService<'a> {
         Ok(proposal)
     }
 
-    /// Builds a virtual staged [`Project`] snapshot by applying the proposal on a clone.
     pub fn preview_proposal(&self, id: &ProposalId) -> Result<Project, ProposalError> {
         let proposal = self
             .session
@@ -686,7 +647,6 @@ impl<'a> McpProposalService<'a> {
         )
     }
 
-    /// Attaches verification measurements (`VerificationEvidence`) to a `Draft` proposal.
     pub fn record_verification(
         &mut self,
         proposal_id: &ProposalId,
@@ -723,7 +683,6 @@ impl<'a> McpProposalService<'a> {
         Ok(proposal.evidence.as_ref().expect("evidence just attached"))
     }
 
-    /// Submits a verified `Draft` proposal to the check UI's review queue (`PendingReview`).
     pub fn submit_proposal_for_review(
         &mut self,
         proposal_id: &ProposalId,

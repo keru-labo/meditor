@@ -72,7 +72,7 @@ module ProposalWorkflow {
 
   var state: State
 
-  // Accept is intentionally absent from the MCP tool surface; only the check UI may invoke it.
+  // accept_proposal is absent from mcpTools; only the check UI invokes acceptViaUi.
   pure val mcpTools = Set(
     "inspect_project_state",
     "read_timeline_window",
@@ -232,7 +232,6 @@ module ProposalWorkflow {
     advance({ ...state, proposals: replaceProposal(state.proposals, idx, updated) }, "submit", NoError),
   }
 
-  // Human-only UI acceptance boundary. Not exposed in mcpTools.
   action acceptViaUi(idx) = all {
     idx >= 0 and idx < state.proposals.length(),
     state.proposals[idx].status == PendingReview,
@@ -276,7 +275,6 @@ module ProposalWorkflow {
     advance({ ...state, proposals: replaceProposal(state.proposals, idx, updated) }, "discard", NoError),
   }
 
-  // Human direct nudge/edit passes through the same pipeline as accepted AI proposals.
   action humanDirectEdit(nextDoc, summary) = all {
     state.history.length() < 4,
     val nextRev = state.revision + 1

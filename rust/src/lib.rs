@@ -1,5 +1,3 @@
-//! Playback shell library re-exporting GUI-independent core modules alongside legacy AI selection.
-
 #![forbid(unsafe_code)]
 
 pub mod ai;

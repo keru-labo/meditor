@@ -1,13 +1,7 @@
-//! Human-facing review and direct-edit API for the check UI (`meditor-ui`).
+//! Human-only review and direct-edit API for the check UI.
 //!
-//! # Authority boundary
-//!
-//! [`HumanReviewController::accept_proposal`] is the ONLY entry point in
-//! `meditor-core` that promotes a staged [`Proposal`] into a committed
-//! [`Revision`] and [`crate::history::EditHistory`] entry. It lives in a
-//! dedicated module separate from [`crate::proposal::McpProposalService`] so
-//! that an MCP server crate importing only the proposal service cannot expose
-//! acceptance to external AI agents.
+//! Kept separate from [`crate::proposal`] so an MCP server importing only
+//! [`crate::proposal::McpProposalService`] cannot expose proposal acceptance.
 
 use crate::{
     history::{Edit, EditTarget},
@@ -19,7 +13,6 @@ use crate::{
 };
 use anyhow::Result;
 
-/// Result returned when a human approves a verified proposal from the check UI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AcceptOutcome {
     pub proposal_id: ProposalId,
@@ -28,8 +21,6 @@ pub struct AcceptOutcome {
     pub resolved_annotations: Vec<AnnotationId>,
 }
 
-/// Human-only controller used by the check UI for review decisions, annotations,
-/// and direct fine-tuning edits through the shared history pipeline.
 pub struct HumanReviewController<'a> {
     session: &'a mut EditingSession,
 }
@@ -39,13 +30,7 @@ impl<'a> HumanReviewController<'a> {
         Self { session }
     }
 
-    /// Promotes a `PendingReview` proposal into a new committed [`Revision`]
-    /// using the existing [`crate::history::EditHistory`] pipeline.
-    ///
-    /// Re-checks reference freshness (`base_revision` and `expected_digests`)
-    /// immediately before applying. If the committed state changed since the
-    /// proposal was created, marks the proposal [`ProposalStatus::Superseded`]
-    /// and returns [`ProposalError::StaleReference`] without modifying the project.
+    /// Marks the proposal [`ProposalStatus::Superseded`] if freshness check fails.
     pub fn accept_proposal(&mut self, id: &ProposalId) -> Result<AcceptOutcome, ProposalError> {
         let (status, base_revision, expected_digests, operations, annotation_ids, verified) = {
             let proposal = self
@@ -124,8 +109,6 @@ impl<'a> HumanReviewController<'a> {
         })
     }
 
-    /// Rejects a `PendingReview` proposal with a human feedback reason,
-    /// leaving committed project state and revision untouched.
     pub fn reject_proposal(
         &mut self,
         id: &ProposalId,
@@ -144,7 +127,6 @@ impl<'a> HumanReviewController<'a> {
         Ok(proposal)
     }
 
-    /// Registers a new `Open` [`Annotation`] stamped with the current revision.
     pub fn add_annotation(
         &mut self,
         target: AnnotationTarget,
@@ -167,8 +149,6 @@ impl<'a> HumanReviewController<'a> {
             .expect("just pushed annotation")
     }
 
-    /// Applies a direct human edit (for example from the check UI fine-tuning bar)
-    /// through the exact same [`crate::history::EditHistory`] pipeline used by accepted proposals.
     pub fn apply_direct_edit(
         &mut self,
         edit: Edit,
@@ -286,7 +266,6 @@ mod tests {
             id
         };
 
-        // Committed state stays untouched until human UI accepts.
         assert_eq!(session.revision().number, RevisionNumber(1));
         assert_eq!(session.project().captions[0].text, "ボス戦");
         assert!(!session.history().can_undo());
@@ -301,7 +280,6 @@ mod tests {
         assert!(session.history().can_undo());
         assert_eq!(session.annotations()[0].status, AnnotationStatus::Resolved);
 
-        // Accepted edit is reversible through the exact same EditHistory.
         let undone = HumanReviewController::new(&mut session).undo().unwrap();
         assert!(
             matches!(undone, Some((rev, EditTarget::Caption(0))) if rev.number == RevisionNumber(3))

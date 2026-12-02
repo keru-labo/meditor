@@ -1,5 +1,4 @@
-//! GUI-independent editing core: project model, reversible history, seek state,
-//! subtitle styling, caption overlay, PCM mixing, local transcription, and export.
+//! GUI-independent editing core.
 
 #![forbid(unsafe_code)]
 
