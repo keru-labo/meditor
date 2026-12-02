@@ -1,6 +1,6 @@
 [workspace]
-members = [".", "crates/meditor-core", "crates/meditord"]
-default-members = [".", "crates/meditor-core", "crates/meditord"]
+members = [".", "crates/meditor-core", "crates/meditord", "crates/meditor-mcp"]
+default-members = [".", "crates/meditor-core", "crates/meditord", "crates/meditor-mcp"]
 resolver = "3"
 
 [package]

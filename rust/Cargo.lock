@@ -2739,6 +2739,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "meditor-mcp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "gherkin",
+ "hound",
+ "meditor-core",
+ "meditord",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "meditor-playback"
 version = "0.1.0"
 dependencies = [
