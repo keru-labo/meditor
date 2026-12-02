@@ -22,6 +22,7 @@
 | 映像クリップ・タイムライン | [機能定義](video-timeline.md) | [シナリオ](video-timeline.feature) |
 | 音声トラック・ミックス編集 | [機能定義](audio-editing.md) | [シナリオ](audio-editing.feature) |
 | チャットでの AI 編集 | [機能定義](chat-editing.md) | [シナリオ](chat-editing.feature) |
+| MCP による知覚・編集提案・注釈・確認 | [機能定義](mcp-editing.md) | [シナリオ](mcp-editing.feature) |
 | 単一クリップの切り出しと修正 | [詳細定義](ai-clip-editing.md) | [シナリオ](ai-clip-editing.feature) |
 | FFmpeg 設定・ノード編集 | [機能定義](ffmpeg-controls.md) | [シナリオ](ffmpeg-controls.feature) |
 | チャット履歴・作業履歴 | [機能定義](edit-history.md) | [シナリオ](edit-history.feature) |
