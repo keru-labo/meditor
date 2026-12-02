@@ -14,7 +14,7 @@ const MAX_SAVED_EDITS_PER_STACK: usize = 128;
 const MAX_SAVED_STACK_BYTES: usize = 512 * 1024;
 const MAX_ARCHIVE_BYTES: usize = 2 * MAX_SAVED_STACK_BYTES + 64;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
     content = "value",
@@ -37,6 +37,7 @@ pub enum Edit {
     SubtitleStyle(SubtitleStyle),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EditTarget {
     Caption(usize),
     Clip,
@@ -46,7 +47,11 @@ pub enum EditTarget {
 impl Edit {
     // The same operation can be replayed in both directions because it retains
     // the previous value after each application.
-    fn exchange(&mut self, project: &mut Project, duration: i64) -> Result<Option<EditTarget>> {
+    pub(crate) fn exchange(
+        &mut self,
+        project: &mut Project,
+        duration: i64,
+    ) -> Result<Option<EditTarget>> {
         match self {
             Self::Caption {
                 row,

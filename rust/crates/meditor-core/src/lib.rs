@@ -7,7 +7,10 @@ pub mod audio_mix;
 pub mod caption_overlay;
 pub mod export;
 pub mod history;
+pub mod human_review;
 pub mod project;
+pub mod proposal;
+mod sha256;
 pub mod subtitle_style;
 pub mod transcription;
 

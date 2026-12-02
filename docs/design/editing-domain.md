@@ -38,6 +38,14 @@ AI に観測値を渡すときは、プロジェクトのデータ開示ポリ�
 - 特定の変更を戻す依頼では、対象の変更と、その対象に依存する後続の編集を確認する。たとえば、別クリップへの字幕修正は残せる。作成したクリップに後から付けた字幕に影響が及ぶ場合は、対象と影響を示し、同意が得られた内容を反映する。
 - 差し戻しは元の変更と関連付けた新しい変更として記録する。確認中に関係する編集が変わった場合は、影響を再確認する。 [履歴と差し戻しの仕様](../features/edit-history.md)
 
+## 編集提案と承認の権限境界
+
+外部 AI エージェントからの編集は、確定済みの**編集版**へ直接反映せず、`meditor-core` の**編集提案（`Proposal`）**としてステージングする。
+
+- **編集版と参照状態トークン**: `EditingSession` は単調増加する `RevisionNumber` と編集状態の SHA-256 ダイジェスト（`StateDigest`）からなる `Revision` を保持する。提案の作成・更新・承認直前に `base_revision` と `ExpectedDigests`（タイムライン・対象字幕・対象トラックのダイジェスト）を照合し、不一致なら `STALE_REFERENCE` で差し戻す。
+- **原子的検証と既存履歴の再利用**: `Proposal` は既存の `history::Edit` の束を保持し、仮適用クローン上で全操作を検証してからステージングする。承認された提案と人間の微調整直接操作は、どちらも同じ `EditHistory::apply` パイプラインを通過し、単一の可逆な**作業履歴**へ記録される。
+- **モジュール境界による承認（accept）の隔離**: MCP 層がバインドする `meditor_core::proposal::McpProposalService` には `accept` および `reject` 操作を定義せず、`EXPOSED_TOOLS` にも含めない。承認（`accept_proposal`）・却下（`reject_proposal`）・注釈登録（`add_annotation`）・直接微調整（`apply_direct_edit`）は人間用チェック UI 専用の別モジュール `meditor_core::human_review::HumanReviewController` にのみ提供する。
+
 ## 書き出しに使う編集版
 
 | モード | 書き出しを開始する時点 |
