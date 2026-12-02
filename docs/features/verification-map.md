@@ -74,17 +74,9 @@
 | [未許可のデータ種別に対する知覚ツール呼び出しを POLICY_DENIED で遮断する](mcp-editing.feature#L94) | 計画。MCP 層のプロジェクト単位データ開示ポリシーと `POLICY_DENIED` 遮断が未実装。 | 計画（Phase 0 で `ProposalWorkflow.qnt` を追加予定） | なし | 未許可種別の知覚ツール呼び出しを遮断し、フレーム不返却と編集版保持を検証（Phase 1）。 |
 | [文字起こし・話者識別と音声分離を PC 内で実行し生メディアを外部へ送らない](mcp-editing.feature#L101) | 一部（計画）。ローカル文字起こし実行基盤はあるが、MCP の `run_local_media_job`、話者識別、音声分離は未実装。 [ローカル文字起こし](../../rust/src/transcription.rs#L110) | 計画（旧 `CodexConnection.qnt` からの移行対象） | 一部。模擬 CLI によるローカル WAV からの SRT 生成と入力保持を検証。 [模擬 CLI の受入](../../rust/tests/local_transcription.rs#L50) | 話者識別と音声分離のローカル実装、および全経路で生メディアを外部へ送信しないことの確認（Phase 3）。 |
 
-## チャットでの AI 編集
-
-| BDD シナリオ | 実装状況 | 仕様モデル | 実装の検証 | 残っていること |
-| --- | --- | --- | --- | --- |
-| [依頼に応じて編集可能な実況動画を作る](chat-editing.feature#L4) | 一部。字幕を参照した依頼で単一区間を適用し、素材時刻を基準に字幕を表示できる。 [GUI 適用処理](../../rust/src/main.rs#L1142) · [字幕の時刻基準](../../rust/src/main.rs#L545) | [ChatHistoryWorkflow のシナリオ](../../verification/quint/ChatHistoryWorkflow.qnt)。補足検証は 単一区間の応答を反映する条件。 [Quint](../../verification/quint/ChatEdit.qnt#L151) | 一部。区間選択の入出力と単一区間の字幕時刻を検査。 [区間選択](../../rust/src/ai.rs#L233) · [素材時刻の字幕](../../rust/tests/project_acceptance.rs#L72) | 複数の見どころの配置、待機区間の除去・連結後の字幕同期、依頼からプレビュー・修正までの通し検証 |
-| [同じチャットで追加指示し、GUI でも修正する](chat-editing.feature#L17) | 一部。GUI で字幕は修正できる。複数クリップの配置と追加指示は不足。 [現状と不足機能](../editor-capability-gap.md#プレビュー版の現状と不足機能) | [ChatHistoryWorkflow のシナリオ](../../verification/quint/ChatHistoryWorkflow.qnt) | 一部。字幕修正とプレビューの参照結果を検査。 [Rust 単体テスト](../../rust/src/caption_overlay.rs#L145) | 会話を引き継いだ並べ替えと話者音量の変更、同じプロジェクトでの通し検証 |
-| [チャットで映像と音声の処理を追加する](chat-editing.feature#L24) | 一部。チャットで縦横比を出力設定として提案できる。 [AI 応答型](../../rust/src/ai.rs#L24) · [GUI 適用処理](../../rust/src/main.rs#L1159) | [ChatHistoryWorkflow のシナリオ](../../verification/quint/ChatHistoryWorkflow.qnt) | 一部。明示された出力設定と未指定値を区別する応答解析の検査。 [Rust 単体テスト](../../rust/src/ai.rs#L300) | チャットからのテロップ装飾・ズーム・効果音と、縦長の設定を同じプロジェクトとプレビューに反映する検証 |
-| [中断後に届いた編集結果で作業中の変更を上書きしない](chat-editing.feature#L36) | 実装済み。中断後の応答を破棄し、適用時に字幕などの前提を照合する。 [中断と結果の受け取り](../../rust/src/chat.rs#L47) · [GUI 適用処理](../../rust/src/main.rs#L1117) | [ChatHistoryWorkflow のシナリオ](../../verification/quint/ChatHistoryWorkflow.qnt)。補足検証は 中断→字幕編集→応答のシナリオと編集保持の不変条件。 [Quint・TLC](../../verification/quint/ChatEdit.qnt#L130) | 一部。中断後の遅延応答を Rust に再生し、字幕と要求の状態を照合。入力一致は単体でも検査。 [ITF 再生](../../rust/src/chat.rs#L176) · [入力照合](../../rust/src/chat.rs#L142) | GUI の中断と字幕編集から、遅い応答を取り込むところまでの通し検証 |
-| [一度に依頼した編集の途中で失敗した場合は現在の編集を保持する](chat-editing.feature#L43) | 計画。現行の応答は単一区間と任意の出力設定。 [AI 応答型](../../rust/src/ai.rs#L24) | [ChatHistoryWorkflow のシナリオ](../../verification/quint/ChatHistoryWorkflow.qnt)。補足検証は 単一区間の依頼が失敗したときの編集保持。 [Quint・TLC](../../verification/quint/ChatEdit.qnt#L130) | 一部。不正な単一区間応答の拒否を検査。 [Rust 単体テスト](../../rust/src/ai.rs#L277) | カットと音量をまとめて適用する経路と、途中失敗時の両方の保持・理由表示の検証 |
-
 ## AI による実況動画の切り出しと GUI での修正
+
+> **移行中の扱い**: `ai-clip-editing.feature` は現行の GUI 証跡キャプチャ（[history_report_spec.rs](../../rust/src/history_report_spec.rs)、[gherkin_report_catalog.py](../../tools/gherkin_report_catalog.py)）が参照しているため、Phase 4 の旧 GUI 廃止まで保持する。再設計後の新体験（外部エージェント＋MCP＋注釈＋チェック用 UI）では [mcp-editing.feature](mcp-editing.feature) を正とする。
 
 | BDD シナリオ | 実装状況 | 仕様モデル | 実装の検証 | 残っていること |
 | --- | --- | --- | --- | --- |
@@ -137,11 +129,18 @@
 | [AI の提案を確認して書き出しを中止する](video-export.feature#L76) | 実装済み。 [設定画面のキャンセルは出力を起動しない](../../rust/ui/export-settings.slint#L42)。 [通常と AI で別の設定画面を使用し、通常画面の初期値を保持](../../rust/ui/editor.slint#L404) | [ExportWorkflow のシナリオ](../../verification/quint/ExportWorkflow.qnt) | 一部。 [高画質・縦長と両設定未指定の変換](../../rust/src/export.rs#L652) · [高画質・縦長でキャンセルする手動手順](../ai-selection.md#書き出しまで確認する) | 縦長のみの提案で標準画質を確認し、キャンセル後のファイル不生成、区間保持、初回の通常画面の既定値を照合 |
 | [提案したクリップを取り消すかプロジェクトを切り替える](video-export.feature#L85) | 実装済み。 [区間を元に戻した場合](../../rust/src/main.rs#L501)と[プロジェクトを切り替えた場合](../../rust/src/main.rs#L169)に提案ボタンの状態を解除 | [ExportWorkflow のシナリオ](../../verification/quint/ExportWorkflow.qnt)。補足検証は  [AI 結果の反映](../../verification/quint/ChatEdit.qnt)と[クリップの Undo](../../verification/quint/EditHistory.qnt#L150)。提案ボタンは対象外 | [区間と字幕の基準の Undo / Redo](../../rust/tests/history_acceptance.rs#L293) | 両操作の後で提案ボタンが消えることを GUI で確認 |
 
-## Codex App Server への接続と素材の送信許可
+## 削除・置き換え済みシナリオの記録
 
-| BDD シナリオ | 実装状況 | 仕様モデル | 実装の検証 | 残っていること |
-| --- | --- | --- | --- | --- |
-| [ChatGPT にログインした Codex で指示と字幕を送る](ai-connections.feature#L4) | 実装済み（[送信内容の組み立て](../../rust/src/ai.rs#L75)、[認証確認](../../rust/src/ai/app_server.rs#L428)） | [CodexConnection のシナリオ](../../verification/quint/CodexConnection.qnt) | 指示・区間条件・時刻付き字幕だけの JSON を照合し、映像・音声・ローカル素材パスを送信項目に含めないことを確認。模擬 RPC ではテキスト入力だけを送ることを検証。 [JSON の単体テスト](../../rust/src/ai.rs#L245) · [模擬 RPC](../../rust/src/ai/app_server.rs#L649) | [実機手順](../ai-selection.md#windows-で試す) に沿ったログイン済み Windows での確認 |
-| [ログインしていない状態で編集を依頼する](ai-connections.feature#L11) | 実装済み（[ChatGPT アカウントが確認できなければログインを案内](../../rust/src/ai/app_server.rs#L428)） | [CodexConnection のシナリオ](../../verification/quint/CodexConnection.qnt) | [模擬 RPC](../../rust/src/ai/app_server.rs#L659) で非 ChatGPT アカウントの場合に指示と字幕を送らないことを確認 | 未ログイン応答・GUI の案内・編集状態の保持を一続きで確認 |
-| [実行ツールの無効化または区間選択モデルを確認できない](ai-connections.feature#L18) | 実装済み（[機能設定の確認](../../rust/src/ai/app_server.rs#L419)、[指定モデルの照合](../../rust/src/ai/app_server.rs#L449)） | [CodexConnection のシナリオ](../../verification/quint/CodexConnection.qnt) | [模擬 RPC](../../rust/src/ai/app_server.rs#L659) で Code Mode 有効・他モデルの場合に指示と字幕を送らないことを確認 | GUI のエラー表示と編集状態の保持を確認 |
-| [文字起こし・話者識別と音声分離を PC 内で行う](ai-connections.feature#L26) | 一部（[ローカル文字起こし](../../rust/src/transcription.rs#L110)） | [CodexConnection のシナリオ](../../verification/quint/CodexConnection.qnt) | [模擬 CLI の受入](../../rust/tests/local_transcription.rs#L50) でローカル WAV からの SRT 生成と入力保持 | 話者識別と音声分離の実装、全経路で映像・音声を送信しないことの確認 |
+内蔵チャットおよび Codex App Server 固定接続を前提としていた `chat-editing.feature` と `ai-connections.feature` は、MCP 駆動・知覚ベース編集への再設計に伴い廃止した。各シナリオの置き換え先と削除理由を以下に記録する。
+
+| 旧ファイル | 旧シナリオ | 処置と理由 |
+| --- | --- | --- |
+| `chat-editing.feature` | `依頼に応じて編集可能な実況動画を作る` | 置き換え。内蔵チャットによる即時反映を廃止し、外部 AI エージェント＋MCP＋確認証跡＋承認のフローへ移行した。置き換え先: [外部エージェントが MCP 経由で実況動画の構成と処理を編集提案する](mcp-editing.feature#L71) |
+| `chat-editing.feature` | `同じチャットで追加指示し、GUI でも修正する` | 置き換え。会話履歴の保持は外部 AI エージェントへ委譲し、追加調整は注釈フロー・却下後再依頼・微調整バーへ整理した。置き換え先: [注釈フロー](mcp-editing.feature#L6) · [微調整バー](mcp-editing.feature#L37) · [却下と再依頼](mcp-editing.feature#L63) |
+| `chat-editing.feature` | `チャットで映像と音声の処理を追加する` | 置き換え。内蔵チャット前提を廃止し、MCP の編集提案・確認証跡・承認フローへ統合した。置き換え先: [外部エージェントが MCP 経由で実況動画の構成と処理を編集提案する](mcp-editing.feature#L71) |
+| `chat-editing.feature` | `中断後に届いた編集結果で作業中の変更を上書きしない` | 置き換え。内蔵チャットの依頼中断モデルを廃止し、参照状態トークンによる楽観的鮮度検証へ置き換えた。置き換え先: [編集提案の前提になった編集版が変わった場合は STALE_REFERENCE で差し戻される](mcp-editing.feature#L48) |
+| `chat-editing.feature` | `一度に依頼した編集の途中で失敗した場合は現在の編集を保持する` | 置き換え。チャット応答の検証から MCP 編集提案の原子的検証へ移行した。置き換え先: [編集提案に含まれる操作の一部が検証に失敗した場合は編集版を変更しない](mcp-editing.feature#L87) |
+| `ai-connections.feature` | `ChatGPT にログインした Codex で指示と字幕を送る` | 削除（データ境界のみ置き換え）。Codex App Server 固定接続と ChatGPT ログイン管理はエージェント非依存の MCP 設計と矛盾するため廃止した。外部開示のデータ境界はプロジェクト単位のデータ開示ポリシーへ置き換えた。置き換え先: [未許可のデータ種別に対する知覚ツール呼び出しを POLICY_DENIED で遮断する](mcp-editing.feature#L94) |
+| `ai-connections.feature` | `ログインしていない状態で編集を依頼する` | 削除（置き換え先なし）。認証状態の確認やログイン案内は外部 AI エージェント側の責務であり、meditor コアおよび MCP 層では扱わない。 |
+| `ai-connections.feature` | `実行ツールの無効化または区間選択モデルを確認できない` | 削除（置き換え先なし）。Codex App Server 固有の Code Mode 検査および固定モデル照合であり、任意の MCP クライアントを受け入れる設計では不要になった。 |
+| `ai-connections.feature` | `文字起こし・話者識別と音声分離を PC 内で行う` | 置き換え。ローカル PC 内処理と生メディア非送信の境界は維持し、MCP 構成のシナリオへ移設した。置き換え先: [文字起こし・話者識別と音声分離を PC 内で実行し生メディアを外部へ送らない](mcp-editing.feature#L101) |

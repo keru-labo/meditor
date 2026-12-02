@@ -11,7 +11,7 @@
 | 文字起こし | ローカルの whisper-cli と用意した WAV から SRT を作り、GUI で読み込む | 素材からの直接実行、単語時刻と話者識別、範囲・トラックを指定した再処理。 [文字起こし](features/transcription.md) |
 | 字幕 | 本文・話者の変更、映像への重ね表示と焼き込み | 字幕を追加・分割・結合して表示時刻を変更する操作、フォント・色・縁取り・背景・配置、プレビューと出力の見た目の一致。 [字幕編集](features/subtitle-editing.md) |
 | 映像キャンバス・出力 | 画質と縦横比を選び、単一クリップを MP4 に出力 | 書き出しサイズでのプレビュー、枠に合わせた切り出しと位置調整、余白の背景設定、出力設定の保存と依頼ごとの指定。 [書き出し](features/video-export.md) |
-| AI 編集・履歴 | Codex が単一区間と出力設定を提案し、人が確認後に出力。字幕・クリップの Undo / Redo を保存 | 会話を続けて複数の編集を適用する操作、履歴から指定した変更の差し戻し、依頼から出力までの実行。 [AI 編集](features/chat-editing.md) · [履歴](features/edit-history.md) |
+| AI 編集・履歴 | Codex が単一区間と出力設定を提案し、人が確認後に出力。字幕・クリップの Undo / Redo を保存 | MCP 経由の知覚・編集提案・確認証跡・注釈フロー、履歴から指定した変更の差し戻し、依頼から出力までの実行。 [MCP 編集](features/mcp-editing.md) · [履歴](features/edit-history.md) |
 
 字幕を表示する黒い矩形と、縦長などに変換したとき映像の外側へ書き出される黒い余白は別の問題。現状はプレビューの字幕に半透明の暗い矩形があり、焼き込み MP4 には固定のフォント・縁取りが使われる。指定の縦横比へ変換するときは映像全体を残し、余った部分を黒で埋める。 [字幕プレビューの実装](https://github.com/keru-labo/meditor/blob/1f01b88e52a4a9754bf6218530d3612248632fbc/rust/ui/editor.slint#L109-L145) · [字幕と出力キャンバスの実装](https://github.com/keru-labo/meditor/blob/1f01b88e52a4a9754bf6218530d3612248632fbc/rust/src/export.rs)
 
