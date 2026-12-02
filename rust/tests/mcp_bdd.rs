@@ -33,10 +33,7 @@ const PLANNED: [(&str, usize); 8] = [
         "目標 LUFS に合わせて音量をノーマライズし再計測で一致を確認する",
         1,
     ),
-    (
-        "微調整バーで字幕の表示時刻を直接操作して作業履歴に残す",
-        2,
-    ),
+    ("微調整バーで字幕の表示時刻を直接操作して作業履歴に残す", 2),
     (
         "外部エージェントが MCP 経由で実況動画の構成と処理を編集提案する",
         4,
@@ -296,7 +293,9 @@ fn run_case(steps: &[&Step], case: &Case<'_>, placeholder: &Regex) -> Result<()>
                 }
             }
             "参照鮮度の不一致として STALE_REFERENCE が返される" => {
-                let error = last_error.as_ref().context("expected STALE_REFERENCE error")?;
+                let error = last_error
+                    .as_ref()
+                    .context("expected STALE_REFERENCE error")?;
                 ensure!(
                     error.code() == "STALE_REFERENCE",
                     "expected STALE_REFERENCE, got {error}"
@@ -346,12 +345,14 @@ fn run_case(steps: &[&Step], case: &Case<'_>, placeholder: &Regex) -> Result<()>
                     "MCP tool list must never expose accept: {tools:?}"
                 );
             }
-            "制作者がチェック用 UI の人間用承認経路からその編集提案を承認する" => {
+            "制作者がチェック用 UI の人間用承認経路からその編集提案を承認する" =>
+            {
                 let s = session.as_mut().context("session not initialized")?;
                 let id = proposal_id.as_ref().context("proposal not created")?;
                 accept_outcome = Some(HumanReviewController::new(s).accept_proposal(id)?);
             }
-            "編集提案が新しい編集版として確定し、作業履歴に記録される" => {
+            "編集提案が新しい編集版として確定し、作業履歴に記録される" =>
+            {
                 let s = session.as_ref().context("session not initialized")?;
                 let id = proposal_id.as_ref().context("proposal not created")?;
                 let outcome = accept_outcome.as_ref().context("accept outcome missing")?;
@@ -378,12 +379,14 @@ fn run_case(steps: &[&Step], case: &Case<'_>, placeholder: &Regex) -> Result<()>
                 proposal_id = Some(stage_verified_caption_proposal(&mut s, "ボス戦開始")?);
                 session = Some(s);
             }
-            "制作者がその編集提案を「開始がまだ少し早い」という理由で却下する" => {
+            "制作者がその編集提案を「開始がまだ少し早い」という理由で却下する" =>
+            {
                 let s = session.as_mut().context("session not initialized")?;
                 let id = proposal_id.as_ref().context("proposal not created")?;
                 HumanReviewController::new(s).reject_proposal(id, "開始がまだ少し早い")?;
             }
-            "編集提案の状態が却下済みになり、確定済みの編集版 1 は変更されない" => {
+            "編集提案の状態が却下済みになり、確定済みの編集版 1 は変更されない" =>
+            {
                 let s = session.as_ref().context("session not initialized")?;
                 let id = proposal_id.as_ref().context("proposal not created")?;
                 let proposal = s.proposal(id).context("proposal missing")?;
@@ -418,7 +421,8 @@ fn run_case(steps: &[&Step], case: &Case<'_>, placeholder: &Regex) -> Result<()>
                     .clone();
                 last_annotation_id = Some(annotation_id);
             }
-            "新しい注釈が未解決状態で登録され、依頼内容と対象情報を取得できる" => {
+            "新しい注釈が未解決状態で登録され、依頼内容と対象情報を取得できる" =>
+            {
                 let s = session.as_mut().context("session not initialized")?;
                 let expected_id = last_annotation_id
                     .as_ref()

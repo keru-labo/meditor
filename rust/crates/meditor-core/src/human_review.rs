@@ -108,7 +108,8 @@ impl<'a> HumanReviewController<'a> {
 
         let mut resolved_annotations = Vec::new();
         for annotation in &mut self.session.annotations {
-            if annotation_ids.contains(&annotation.id) && annotation.status == AnnotationStatus::Open
+            if annotation_ids.contains(&annotation.id)
+                && annotation.status == AnnotationStatus::Open
             {
                 annotation.status = AnnotationStatus::Resolved;
                 resolved_annotations.push(annotation.id.clone());
@@ -298,14 +299,13 @@ mod tests {
         assert_eq!(outcome.resolved_annotations, vec![annotation_id.clone()]);
         assert_eq!(session.project().captions[0].text, "ボス戦開始");
         assert!(session.history().can_undo());
-        assert_eq!(
-            session.annotations()[0].status,
-            AnnotationStatus::Resolved
-        );
+        assert_eq!(session.annotations()[0].status, AnnotationStatus::Resolved);
 
         // Accepted edit is reversible through the exact same EditHistory.
         let undone = HumanReviewController::new(&mut session).undo().unwrap();
-        assert!(matches!(undone, Some((rev, EditTarget::Caption(0))) if rev.number == RevisionNumber(3)));
+        assert!(
+            matches!(undone, Some((rev, EditTarget::Caption(0))) if rev.number == RevisionNumber(3))
+        );
         assert_eq!(session.project().captions[0].text, "ボス戦");
     }
 

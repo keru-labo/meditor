@@ -482,10 +482,7 @@ impl EditingSession {
         self.revision.clone()
     }
 
-    pub(crate) fn proposal_mut(
-        &mut self,
-        id: &ProposalId,
-    ) -> Result<&mut Proposal, ProposalError> {
+    pub(crate) fn proposal_mut(&mut self, id: &ProposalId) -> Result<&mut Proposal, ProposalError> {
         self.proposals
             .iter_mut()
             .find(|proposal| proposal.id == *id)
