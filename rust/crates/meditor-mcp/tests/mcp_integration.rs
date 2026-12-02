@@ -12,10 +12,11 @@ use meditor_core::{
 use meditord::rpc::call_unix_rpc;
 use serde_json::{Value, json};
 use std::{
+    env,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
-    sync::OnceLock,
+    sync::Mutex,
 };
 
 struct McpProcessClient {
@@ -156,43 +157,64 @@ impl McpProcessClient {
 }
 
 fn ensure_meditord_bin() -> Result<PathBuf> {
-    static BIN: OnceLock<PathBuf> = OnceLock::new();
-    if let Some(path) = BIN.get() {
+    static BIN: Mutex<Option<PathBuf>> = Mutex::new(None);
+    let mut cached = BIN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(path) = cached.as_ref() {
         return Ok(path.clone());
     }
-    let mcp_bin = PathBuf::from(env!("CARGO_BIN_EXE_meditor-mcp"));
-    let sibling = mcp_bin
-        .parent()
-        .context("meditor-mcp binary has no parent dir")?
-        .join(format!("meditord{}", std::env::consts::EXE_SUFFIX));
-    if !sibling.is_file() {
-        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join("Cargo.toml");
-        let status = Command::new(env!("CARGO"))
-            .args([
-                "build",
-                "--manifest-path",
-                manifest.to_str().context("non-UTF8 manifest path")?,
-                "--offline",
-                "-p",
-                "meditord",
-                "--bin",
-                "meditord",
-            ])
-            .status()?;
-        ensure!(
-            status.success(),
-            "failed to build meditord binary for integration test"
-        );
+
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("Cargo.toml");
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
+    let mut cmd = Command::new(cargo);
+    cmd.args([
+        "build",
+        "--manifest-path",
+        manifest.to_str().context("non-UTF8 manifest path")?,
+        "--locked",
+        "--offline",
+        "-p",
+        "meditord",
+        "--bin",
+        "meditord",
+        "--message-format=json",
+    ]);
+    if !cfg!(debug_assertions) {
+        cmd.arg("--release");
     }
+
+    let output = cmd
+        .output()
+        .context("failed to run cargo build for meditord")?;
     ensure!(
-        sibling.is_file(),
-        "meditord binary missing at {}",
-        sibling.display()
+        output.status.success(),
+        "failed to build meditord binary for integration test:\n{}",
+        String::from_utf8_lossy(&output.stderr)
     );
-    let _ = BIN.set(sibling.clone());
-    Ok(sibling)
+
+    let executable = String::from_utf8(output.stdout)
+        .context("cargo build emitted non-UTF8 JSON output")?
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|msg| {
+            msg["reason"] == "compiler-artifact"
+                && msg["target"]["name"] == "meditord"
+                && msg["target"]["kind"]
+                    .as_array()
+                    .is_some_and(|kinds| kinds.iter().any(|kind| kind == "bin"))
+        })
+        .filter_map(|msg| msg["executable"].as_str().map(PathBuf::from))
+        .next_back()
+        .context("cargo build did not report an executable path for meditord")?;
+
+    ensure!(
+        executable.is_file(),
+        "meditord binary missing at {}",
+        executable.display()
+    );
+    *cached = Some(executable.clone());
+    Ok(executable)
 }
 
 /// Generates a 5s testsrc MP4 and a 5s 48kHz stereo WAV containing silence [0..1.5s),
