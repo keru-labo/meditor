@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-anyhow = "=1.0.104"
+anyhow = "=1.0.105"
 hound = "=3.5.1"
 pathdiff = "=0.2.3"
 regex = "=1.13.2"
