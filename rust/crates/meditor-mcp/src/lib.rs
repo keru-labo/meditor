@@ -13,23 +13,33 @@
 
 #![forbid(unsafe_code)]
 
-use anyhow::{Context, Result, bail};
+#[cfg(unix)]
+use anyhow::Context;
+use anyhow::{Result, bail};
 use meditor_core::proposal::{DataDisclosurePolicy, McpProposalService};
+#[cfg(not(unix))]
+use meditord::rpc::UNSUPPORTED_TRANSPORT_ERROR;
+#[cfg(unix)]
+use meditord::rpc::call_unix_rpc;
 use meditord::{
     rpc::{
         INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, JSONRPC_VERSION, METHOD_NOT_FOUND,
-        PARSE_ERROR, RpcRequest, RpcResponse, call_unix_rpc,
+        PARSE_ERROR, RpcRequest, RpcResponse,
     },
     tools::{ToolCallOutput, ToolError},
 };
 use serde_json::{Value, json};
+#[cfg(unix)]
 use std::{
     env,
-    io::{BufRead, Write},
-    path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
+};
+use std::{
+    io::{BufRead, Write},
+    path::{Path, PathBuf},
+    process::Child,
 };
 
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -48,6 +58,7 @@ pub struct BridgeConfig {
 /// Ensures `meditord` is reachable on `config.socket_path`, spawning it headless if needed.
 /// Returns `Ok(Some(child))` when this process spawned the daemon, or `Ok(None)` when
 /// connecting to an already-running daemon.
+#[cfg(unix)]
 pub fn ensure_daemon_running(config: &BridgeConfig) -> Result<Option<Child>> {
     if call_unix_rpc(&config.socket_path, "daemon.ping", json!({})).is_ok() {
         return Ok(None);
@@ -96,6 +107,13 @@ pub fn ensure_daemon_running(config: &BridgeConfig) -> Result<Option<Child>> {
     )
 }
 
+/// Fails fast on non-Unix platforms because Phase 1 transport is Unix-domain-socket only.
+#[cfg(not(unix))]
+pub fn ensure_daemon_running(_config: &BridgeConfig) -> Result<Option<Child>> {
+    bail!(UNSUPPORTED_TRANSPORT_ERROR)
+}
+
+#[cfg(unix)]
 fn resolve_daemon_bin(explicit: Option<&Path>) -> PathBuf {
     if let Some(path) = explicit {
         return path.to_path_buf();
@@ -122,7 +140,10 @@ pub fn serve_stdio<R: BufRead, W: Write>(
     reader: R,
     mut writer: W,
 ) -> Result<()> {
+    #[cfg(unix)]
     let mut spawned_child = ensure_daemon_running(config)?;
+    #[cfg(not(unix))]
+    let _ = ensure_daemon_running(config)?;
 
     for line_result in reader.lines() {
         let line = line_result?;
@@ -146,6 +167,7 @@ pub fn serve_stdio<R: BufRead, W: Write>(
         }
     }
 
+    #[cfg(unix)]
     if config.shutdown_daemon_on_exit
         && let Some(mut child) = spawned_child.take()
     {
@@ -273,6 +295,7 @@ fn check_local_policy(policy: DataDisclosurePolicy, tool_name: &str) -> Option<T
     None
 }
 
+#[cfg(unix)]
 fn forward_to_daemon(
     id: Value,
     socket_path: &Path,
@@ -297,4 +320,19 @@ fn forward_to_daemon(
             None,
         )),
     }
+}
+
+#[cfg(not(unix))]
+fn forward_to_daemon(
+    id: Value,
+    _socket_path: &Path,
+    _method: &str,
+    _params: Value,
+) -> Option<RpcResponse> {
+    Some(RpcResponse::err(
+        id,
+        INTERNAL_ERROR,
+        UNSUPPORTED_TRANSPORT_ERROR,
+        None,
+    ))
 }

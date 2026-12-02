@@ -1,6 +1,8 @@
 //! End-to-end integration tests exercising the real `meditor-mcp` stdio binary
 //! with automatic headless `meditord` startup and real FFmpeg-generated fixtures.
 
+#![cfg(unix)]
+
 use anyhow::{Context, Result, ensure};
 use meditor_core::{
     export::ffmpeg_on_path,

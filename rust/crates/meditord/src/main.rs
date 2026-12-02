@@ -5,7 +5,9 @@
 use anyhow::{Context, Result, bail};
 use meditor_core::proposal::DataDisclosurePolicy;
 use meditord::{
-    LoadedDaemonSession, rpc::resolve_socket_path, run_daemon_blocking, validate_project_path,
+    LoadedDaemonSession,
+    rpc::{ensure_transport_supported, resolve_socket_path},
+    run_daemon_blocking, validate_project_path,
 };
 use std::{env, path::PathBuf};
 
@@ -52,6 +54,7 @@ fn main() -> Result<()> {
         }
     }
 
+    ensure_transport_supported()?;
     let project_path = project_path
         .context("--project <path.json> または環境変数 MEDITOR_PROJECT を指定してください")?;
     validate_project_path(&project_path)?;

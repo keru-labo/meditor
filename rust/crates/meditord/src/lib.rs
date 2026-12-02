@@ -25,6 +25,8 @@ pub mod media;
 pub mod rpc;
 pub mod tools;
 
+#[cfg(not(unix))]
+use crate::rpc::UNSUPPORTED_TRANSPORT_ERROR;
 use crate::{
     media::{VideoProbeInfo, probe_video_info},
     rpc::{
@@ -33,7 +35,9 @@ use crate::{
     },
     tools::{ToolCallOutput, ToolError},
 };
-use anyhow::{Context, Result, bail, ensure};
+#[cfg(unix)]
+use anyhow::Context;
+use anyhow::{Result, bail, ensure};
 use meditor_core::{
     history::Edit,
     human_review::HumanReviewController,
@@ -43,6 +47,7 @@ use meditor_core::{
     },
 };
 use serde_json::{Value, json};
+#[cfg(unix)]
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
@@ -50,12 +55,14 @@ use std::{
         fs::PermissionsExt,
         net::{UnixListener, UnixStream},
     },
+    thread,
+};
+use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    thread,
 };
 
 pub struct LoadedDaemonSession {
@@ -126,18 +133,23 @@ pub fn derive_project_id(path: &Path) -> String {
 
 pub struct DaemonHandle {
     pub socket_path: PathBuf,
+    #[cfg(unix)]
     shutdown: Arc<AtomicBool>,
+    #[cfg(unix)]
     join: Option<thread::JoinHandle<()>>,
 }
 
 impl DaemonHandle {
     pub fn stop(&mut self) {
-        self.shutdown.store(true, Ordering::SeqCst);
-        let _ = UnixStream::connect(&self.socket_path);
-        if let Some(handle) = self.join.take() {
-            let _ = handle.join();
+        #[cfg(unix)]
+        {
+            self.shutdown.store(true, Ordering::SeqCst);
+            let _ = UnixStream::connect(&self.socket_path);
+            if let Some(handle) = self.join.take() {
+                let _ = handle.join();
+            }
+            let _ = fs::remove_file(&self.socket_path);
         }
-        let _ = fs::remove_file(&self.socket_path);
     }
 }
 
@@ -148,6 +160,7 @@ impl Drop for DaemonHandle {
 }
 
 /// Binds the Unix domain socket and starts serving JSON-RPC 2.0 requests in a background thread.
+#[cfg(unix)]
 pub fn spawn_daemon(state: LoadedDaemonSession, socket_path: PathBuf) -> Result<DaemonHandle> {
     let listener = bind_unix_socket(&socket_path)?;
     let shared = Arc::new(Mutex::new(state));
@@ -166,7 +179,14 @@ pub fn spawn_daemon(state: LoadedDaemonSession, socket_path: PathBuf) -> Result<
     })
 }
 
+/// Fails fast on non-Unix platforms because Phase 1 transport is Unix-domain-socket only.
+#[cfg(not(unix))]
+pub fn spawn_daemon(_state: LoadedDaemonSession, _socket_path: PathBuf) -> Result<DaemonHandle> {
+    bail!(UNSUPPORTED_TRANSPORT_ERROR)
+}
+
 /// Runs the daemon blocking on the current thread until `daemon.shutdown` is received.
+#[cfg(unix)]
 pub fn run_daemon_blocking(state: LoadedDaemonSession, socket_path: &Path) -> Result<()> {
     let listener = bind_unix_socket(socket_path)?;
     let shared = Arc::new(Mutex::new(state));
@@ -176,6 +196,13 @@ pub fn run_daemon_blocking(state: LoadedDaemonSession, socket_path: &Path) -> Re
     Ok(())
 }
 
+/// Fails fast on non-Unix platforms because Phase 1 transport is Unix-domain-socket only.
+#[cfg(not(unix))]
+pub fn run_daemon_blocking(_state: LoadedDaemonSession, _socket_path: &Path) -> Result<()> {
+    bail!(UNSUPPORTED_TRANSPORT_ERROR)
+}
+
+#[cfg(unix)]
 fn bind_unix_socket(socket_path: &Path) -> Result<UnixListener> {
     if let Some(parent) = socket_path.parent()
         && !parent.as_os_str().is_empty()
@@ -206,6 +233,7 @@ fn bind_unix_socket(socket_path: &Path) -> Result<UnixListener> {
     Ok(listener)
 }
 
+#[cfg(unix)]
 fn serve_listener(
     listener: UnixListener,
     shared: Arc<Mutex<LoadedDaemonSession>>,
@@ -228,6 +256,7 @@ fn serve_listener(
     }
 }
 
+#[cfg(unix)]
 fn handle_connection(
     stream: UnixStream,
     shared: Arc<Mutex<LoadedDaemonSession>>,
@@ -241,15 +270,7 @@ fn handle_connection(
         if line.trim().is_empty() {
             continue;
         }
-        let response = match serde_json::from_str::<RpcRequest>(&line) {
-            Ok(req) => dispatch_rpc(req, &shared, &shutdown, socket_path),
-            Err(err) => Some(RpcResponse::err(
-                Value::Null,
-                PARSE_ERROR,
-                format!("JSON 解析エラー: {err}"),
-                None,
-            )),
-        };
+        let response = handle_rpc_line(&line, &shared, &shutdown, socket_path);
         if let Some(resp) = response {
             let mut encoded = serde_json::to_string(&resp)?;
             encoded.push('\n');
@@ -263,6 +284,25 @@ fn handle_connection(
     Ok(())
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
+fn handle_rpc_line(
+    line: &str,
+    shared: &Arc<Mutex<LoadedDaemonSession>>,
+    shutdown: &Arc<AtomicBool>,
+    socket_path: &Path,
+) -> Option<RpcResponse> {
+    match serde_json::from_str::<RpcRequest>(line) {
+        Ok(req) => dispatch_rpc(req, shared, shutdown, socket_path),
+        Err(err) => Some(RpcResponse::err(
+            Value::Null,
+            PARSE_ERROR,
+            format!("JSON 解析エラー: {err}"),
+            None,
+        )),
+    }
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
 fn dispatch_rpc(
     req: RpcRequest,
     shared: &Arc<Mutex<LoadedDaemonSession>>,
@@ -295,7 +335,10 @@ fn dispatch_rpc(
         }
         "daemon.shutdown" => {
             shutdown.store(true, Ordering::SeqCst);
+            #[cfg(unix)]
             let _ = UnixStream::connect(socket_path);
+            #[cfg(not(unix))]
+            let _ = socket_path;
             Some(RpcResponse::ok(id, json!({ "ok": true })))
         }
         "daemon.policy.get" => {
@@ -488,14 +531,19 @@ pub fn validate_project_path(path: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
+    #[cfg(unix)]
     use crate::rpc::call_unix_rpc;
+    #[cfg(unix)]
     use meditor_core::{
         export::ffmpeg_on_path,
         project::{Caption, SECOND, Track},
     };
+    #[cfg(unix)]
     use std::process::{Command, Stdio};
 
+    #[cfg(unix)]
     fn create_test_fixture(dir: &Path) -> Result<PathBuf> {
         let video_path = dir.join("sample.mp4");
         let status = Command::new(ffmpeg_on_path()?)
@@ -562,6 +610,7 @@ mod tests {
         Ok(project_path)
     }
 
+    #[cfg(unix)]
     #[test]
     fn daemon_measures_real_audio_and_frames_over_unix_socket() -> Result<()> {
         let dir = tempfile::tempdir()?;

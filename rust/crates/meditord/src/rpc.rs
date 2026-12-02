@@ -1,14 +1,35 @@
 //! Newline-delimited JSON-RPC 2.0 protocol helpers for local IPC over Unix sockets.
 
+#[cfg(unix)]
 use anyhow::{Context, Result};
+#[cfg(not(unix))]
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     env,
-    io::{BufRead, BufReader, Write},
-    os::unix::net::UnixStream,
     path::{Path, PathBuf},
 };
+#[cfg(unix)]
+use std::{
+    io::{BufRead, BufReader, Write},
+    os::unix::net::UnixStream,
+};
+
+/// Error returned on non-Unix platforms where Phase 1 Unix-domain-socket IPC is unavailable.
+pub const UNSUPPORTED_TRANSPORT_ERROR: &str = "Phase 1 local IPC transport is Unix-domain-socket only; Windows Named Pipe support is future work";
+
+/// Fails fast on non-Unix targets where Phase 1 local IPC transport is unsupported.
+pub fn ensure_transport_supported() -> Result<()> {
+    #[cfg(unix)]
+    {
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        bail!(UNSUPPORTED_TRANSPORT_ERROR)
+    }
+}
 
 pub const JSONRPC_VERSION: &str = "2.0";
 
@@ -81,6 +102,7 @@ pub fn resolve_socket_path(explicit: Option<&Path>) -> PathBuf {
     {
         return PathBuf::from(env_path);
     }
+    #[cfg(unix)]
     if let Some(runtime_dir) = env::var_os("XDG_RUNTIME_DIR")
         && !runtime_dir.is_empty()
     {
@@ -90,6 +112,7 @@ pub fn resolve_socket_path(explicit: Option<&Path>) -> PathBuf {
 }
 
 /// Sends a single newline-delimited JSON-RPC 2.0 request to `meditord` over a Unix socket.
+#[cfg(unix)]
 pub fn call_unix_rpc(socket_path: &Path, method: &str, params: Value) -> Result<RpcResponse> {
     let mut stream = UnixStream::connect(socket_path).with_context(|| {
         format!(
