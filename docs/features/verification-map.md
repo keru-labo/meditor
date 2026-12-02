@@ -62,17 +62,17 @@
 
 | BDD シナリオ | 実装状況 | 仕様モデル | 実装の検証 | 残っていること |
 | --- | --- | --- | --- | --- |
-| [プレビューの字幕注釈から発話立ち上がりを計測して修正提案を確定する](mcp-editing.feature#L6) | 計画。字幕クリック注釈、発話立ち上がり知覚ツール、提案レビューと承認 UI が未実装。 | 計画（Phase 0 で `ProposalWorkflow.qnt` を追加予定） | なし | 注釈＋自動コンテキスト添付、発話立ち上がり計測、提案・再計測・チェック用 UI 承認の通し検証（Phase 1〜2）。 |
-| [波形区間選択の注釈から音割れを計測してゲイン調整を検証する](mcp-editing.feature#L18) | 計画。波形区間選択 UI、LUFS／トゥルーピーク知覚ツール、提案検証が未実装。 | 計画（Phase 0 で `ProposalWorkflow.qnt` を追加予定） | なし | 波形ドラッグ選択と自動コンテキスト添付、音割れ計測、ゲイン提案と再計測・承認の通し検証（Phase 1〜2）。 |
-| [目標 LUFS に合わせて音量をノーマライズし再計測で一致を確認する](mcp-editing.feature#L28) | 計画。ラウドネス計測と確認ツールの MCP 経路が未実装。 | 計画（Phase 0 で `ProposalWorkflow.qnt` を追加予定） | なし | FFmpeg ベースの LUFS／True Peak 計測、ゲイン提案、再計測 PASS のヘッドレス統合テスト（Phase 1）。 |
-| [微調整バーで字幕の表示時刻を直接操作して作業履歴に残す](mcp-editing.feature#L37) | 計画。微調整バー UI と共通パイプライン経由の ±0.10 秒ナッジ操作が未実装。 | 計画（Phase 0 で `ProposalWorkflow.qnt` を追加予定） | なし | チェック用 UI の微調整バーで +0.10 秒／-0.10 秒を適用し、同一編集操作パイプラインで作業履歴に記録されることを検証（Phase 2）。 |
-| [編集提案の前提になった編集版が変わった場合は STALE_REFERENCE で差し戻される](mcp-editing.feature#L48) | 計画。`Revision`、`Proposal`、参照状態トークン検証が未実装。 | 計画（Phase 0 で `ProposalWorkflow.qnt` を追加予定） | なし | チャンク 2 でコア状態機械の鮮度検証と `rust/tests/mcp_bdd.rs` による実行検証を実装する。 |
-| [編集提案の承認はチェック用 UI からのみ実行でき MCP には公開しない](mcp-editing.feature#L56) | 計画。人間用承認 API と MCP 公開境界の型・モジュール分離が未実装。 | 計画（Phase 0 で `ProposalWorkflow.qnt` を追加予定） | なし | チャンク 2 で承認の権限境界と `rust/tests/mcp_bdd.rs` による実行検証を実装する。 |
-| [編集提案を却下し注釈を付けて再依頼できる](mcp-editing.feature#L63) | 計画。`Proposal` の却下遷移と `Annotation` 登録が未実装。 | 計画（Phase 0 で `ProposalWorkflow.qnt` を追加予定） | なし | チャンク 2 で却下遷移・注釈登録と `rust/tests/mcp_bdd.rs` による実行検証を実装する。 |
-| [外部エージェントが MCP 経由で実況動画の構成と処理を編集提案する](mcp-editing.feature#L71) | 計画。外部 MCP クライアント向けの一括提案・再計測・承認経路が未実装。 | 計画（Phase 0 で `ProposalWorkflow.qnt` を追加予定） | なし | 切り出し・複数見どころ・無言除去・縦長キャンバスと字幕装飾の 4 例を MCP＋チェック用 UI で通し検証（Phase 1〜3）。 |
-| [編集提案に含まれる操作の一部が検証に失敗した場合は編集版を変更しない](mcp-editing.feature#L87) | 計画。複数操作の原子的検証と `VALIDATION_FAILED` 応答が未実装。 | 計画（Phase 0 で `ProposalWorkflow.qnt` を追加予定） | なし | 複数操作を含む提案で一部失敗時に部分適用されないことと失敗理由の返却を検証（Phase 0〜1）。 |
-| [未許可のデータ種別に対する知覚ツール呼び出しを POLICY_DENIED で遮断する](mcp-editing.feature#L94) | 計画。MCP 層のプロジェクト単位データ開示ポリシーと `POLICY_DENIED` 遮断が未実装。 | 計画（Phase 0 で `ProposalWorkflow.qnt` を追加予定） | なし | 未許可種別の知覚ツール呼び出しを遮断し、フレーム不返却と編集版保持を検証（Phase 1）。 |
-| [文字起こし・話者識別と音声分離を PC 内で実行し生メディアを外部へ送らない](mcp-editing.feature#L101) | 一部（計画）。ローカル文字起こし実行基盤はあるが、MCP の `run_local_media_job`、話者識別、音声分離は未実装。 [ローカル文字起こし](../../rust/src/transcription.rs#L110) | 計画（旧 `CodexConnection.qnt` からの移行対象） | 一部。模擬 CLI によるローカル WAV からの SRT 生成と入力保持を検証。 [模擬 CLI の受入](../../rust/tests/local_transcription.rs#L50) | 話者識別と音声分離のローカル実装、および全経路で生メディアを外部へ送信しないことの確認（Phase 3）。 |
+| [プレビューの字幕注釈から発話立ち上がりを計測して修正提案を確定する](mcp-editing.feature#L6) | 計画。字幕クリック注釈、発話立ち上がり知覚ツール、提案レビューと承認 UI が未実装。 | [ProposalWorkflow のシナリオ](../../verification/quint/ProposalWorkflow.qnt) | なし | 注釈＋自動コンテキスト添付、発話立ち上がり計測、提案・再計測・チェック用 UI 承認の通し検証（Phase 1〜2）。 |
+| [波形区間選択の注釈から音割れを計測してゲイン調整を検証する](mcp-editing.feature#L18) | 計画。波形区間選択 UI、LUFS／トゥルーピーク知覚ツール、提案検証が未実装。 | [ProposalWorkflow のシナリオ](../../verification/quint/ProposalWorkflow.qnt) | なし | 波形ドラッグ選択と自動コンテキスト添付、音割れ計測、ゲイン提案と再計測・承認の通し検証（Phase 1〜2）。 |
+| [目標 LUFS に合わせて音量をノーマライズし再計測で一致を確認する](mcp-editing.feature#L28) | 計画。ラウドネス計測と確認ツールの MCP 経路が未実装。 | [ProposalWorkflow のシナリオ](../../verification/quint/ProposalWorkflow.qnt) | なし | FFmpeg ベースの LUFS／True Peak 計測、ゲイン提案、再計測 PASS のヘッドレス統合テスト（Phase 1）。 |
+| [微調整バーで字幕の表示時刻を直接操作して作業履歴に残す](mcp-editing.feature#L37) | 計画。微調整バー UI と共通パイプライン経由の ±0.10 秒ナッジ操作が未実装。 | [ProposalWorkflow のシナリオ](../../verification/quint/ProposalWorkflow.qnt) | なし | チェック用 UI の微調整バーで +0.10 秒／-0.10 秒を適用し、同一編集操作パイプラインで作業履歴に記録されることを検証（Phase 2）。 |
+| [編集提案の前提になった編集版が変わった場合は STALE_REFERENCE で差し戻される](mcp-editing.feature#L48) | 計画。`Revision`、`Proposal`、参照状態トークン検証が未実装。 | [ProposalWorkflow のシナリオ](../../verification/quint/ProposalWorkflow.qnt) | なし | チャンク 2 でコア状態機械の鮮度検証と `rust/tests/mcp_bdd.rs` による実行検証を実装する。 |
+| [編集提案の承認はチェック用 UI からのみ実行でき MCP には公開しない](mcp-editing.feature#L56) | 計画。人間用承認 API と MCP 公開境界の型・モジュール分離が未実装。 | [ProposalWorkflow のシナリオ](../../verification/quint/ProposalWorkflow.qnt) | なし | チャンク 2 で承認の権限境界と `rust/tests/mcp_bdd.rs` による実行検証を実装する。 |
+| [編集提案を却下し注釈を付けて再依頼できる](mcp-editing.feature#L63) | 計画。`Proposal` の却下遷移と `Annotation` 登録が未実装。 | [ProposalWorkflow のシナリオ](../../verification/quint/ProposalWorkflow.qnt) | なし | チャンク 2 で却下遷移・注釈登録と `rust/tests/mcp_bdd.rs` による実行検証を実装する。 |
+| [外部エージェントが MCP 経由で実況動画の構成と処理を編集提案する](mcp-editing.feature#L71) | 計画。外部 MCP クライアント向けの一括提案・再計測・承認経路が未実装。 | [ProposalWorkflow のシナリオ](../../verification/quint/ProposalWorkflow.qnt) | なし | 切り出し・複数見どころ・無言除去・縦長キャンバスと字幕装飾の 4 例を MCP＋チェック用 UI で通し検証（Phase 1〜3）。 |
+| [編集提案に含まれる操作の一部が検証に失敗した場合は編集版を変更しない](mcp-editing.feature#L87) | 計画。複数操作の原子的検証と `VALIDATION_FAILED` 応答が未実装。 | [ProposalWorkflow のシナリオ](../../verification/quint/ProposalWorkflow.qnt) | なし | 複数操作を含む提案で一部失敗時に部分適用されないことと失敗理由の返却を検証（Phase 0〜1）。 |
+| [未許可のデータ種別に対する知覚ツール呼び出しを POLICY_DENIED で遮断する](mcp-editing.feature#L94) | 計画。MCP 層のプロジェクト単位データ開示ポリシーと `POLICY_DENIED` 遮断が未実装。 | [ProposalWorkflow のシナリオ](../../verification/quint/ProposalWorkflow.qnt) | なし | 未許可種別の知覚ツール呼び出しを遮断し、フレーム不返却と編集版保持を検証（Phase 1）。 |
+| [文字起こし・話者識別と音声分離を PC 内で実行し生メディアを外部へ送らない](mcp-editing.feature#L101) | 一部（計画）。ローカル文字起こし実行基盤はあるが、MCP の `run_local_media_job`、話者識別、音声分離は未実装。 [ローカル文字起こし](../../rust/src/transcription.rs#L110) | [ProposalWorkflow のシナリオ](../../verification/quint/ProposalWorkflow.qnt) | 一部。模擬 CLI によるローカル WAV からの SRT 生成と入力保持を検証。 [模擬 CLI の受入](../../rust/tests/local_transcription.rs#L50) | 話者識別と音声分離のローカル実装、および全経路で生メディアを外部へ送信しないことの確認（Phase 3）。 |
 
 ## AI による実況動画の切り出しと GUI での修正
 
