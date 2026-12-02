@@ -1,6 +1,6 @@
 # Lean によるシーク制御の検証
 
-Lean 4 を使い、GUI スレッドの `SeekController` の状態遷移を検証する。モデルは [Rust のコントローラー](../../rust/src/lib.rs) の `request`、`invalidate`、`accept_frame` に対応し、要求の一致判定にシリアル番号、時刻、モードを使う。 [Lean モデル](SeekController.lean)
+Lean 4 を使い、GUI スレッドの `SeekController` の状態遷移を検証する。モデルは [Rust のコントローラー](../../rust/crates/meditor-core/src/lib.rs) の `request`、`invalidate`、`accept_frame` に対応し、要求の一致判定にシリアル番号、時刻、モードを使う。 [Lean モデル](SeekController.lean)
 
 ## 検証する性質
 

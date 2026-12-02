@@ -51,7 +51,7 @@ CI も同じ手順でシナリオテスト、TLC による全探索、ITF フィ
 
 ## 作業履歴の Undo / Redo
 
-モデルでは編集済みのスナップショットの列と現在位置で履歴を表す。Rust 実装は Undo と Redo の二つのスタックを使う。操作と結果を ITF に記録し、Rust の受入テストで実際に同じ操作を行って照合する。 [Quint モデル](EditHistory.qnt) · [Rust 実装](../../rust/src/history.rs) · [受入テスト](../../rust/tests/history_acceptance.rs)
+モデルでは編集済みのスナップショットの列と現在位置で履歴を表す。Rust 実装は Undo と Redo の二つのスタックを使う。操作と結果を ITF に記録し、Rust の受入テストで実際に同じ操作を行って照合する。 [Quint モデル](EditHistory.qnt) · [Rust 実装](../../rust/crates/meditor-core/src/history.rs) · [受入テスト](../../rust/tests/history_acceptance.rs)
 
 | 操作 | 条件 | 遷移と結果 |
 | --- | --- | --- |

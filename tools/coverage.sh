@@ -23,8 +23,8 @@ cargo llvm-cov report --ignore-filename-regex "$report_scope" \
 
 line_counts=$(jq -ce '
     .data[0] as $coverage
-    | [$coverage.files[] | select(.filename | test("(^|/)src/(lib|project)\\.rs$")) | .summary.lines] as $core
-    | if ($core | length) != 2 then error("Coverage must include src/lib.rs and src/project.rs") else
+    | [$coverage.files[] | select(.filename | test("(^|/)crates/meditor-core/src/(lib|project)\\.rs$")) | .summary.lines] as $core
+    | if ($core | length) != 2 then error("Coverage must include crates/meditor-core/src/lib.rs and crates/meditor-core/src/project.rs") else
         {
             app: $coverage.totals.lines,
             core: {

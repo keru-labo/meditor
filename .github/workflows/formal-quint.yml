@@ -6,10 +6,9 @@ on:
       - '.github/workflows/formal-quint.yml'
       - 'verification/quint/**'
       - 'docs/features/**'
+      - 'rust/crates/meditor-core/src/**'
       - 'rust/src/chat.rs'
       - 'rust/src/main.rs'
-      - 'rust/src/history.rs'
-      - 'rust/src/project.rs'
       - 'rust/tests/history_acceptance.rs'
   push:
     branches: [main]
@@ -17,10 +16,9 @@ on:
       - '.github/workflows/formal-quint.yml'
       - 'verification/quint/**'
       - 'docs/features/**'
+      - 'rust/crates/meditor-core/src/**'
       - 'rust/src/chat.rs'
       - 'rust/src/main.rs'
-      - 'rust/src/history.rs'
-      - 'rust/src/project.rs'
       - 'rust/tests/history_acceptance.rs'
   workflow_dispatch:
 

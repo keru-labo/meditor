@@ -1,113 +1,17 @@
-use anyhow::{Context, Result, anyhow, ensure};
-use meditor_playback::project::{ClipRange, SECOND, Track};
+use anyhow::{Result, anyhow};
+use meditor_playback::{
+    audio_mix::{BLOCK, CHANNELS, RATE, Wave, first_sample, mix_block},
+    project::{SECOND, Track},
+};
 use sdl2::audio::{AudioQueue, AudioSpecDesired};
 use std::{
-    fs::File,
-    io::{BufReader, Write},
     sync::{Arc, Mutex, mpsc},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
-const RATE: i64 = 48_000;
-const CHANNELS: usize = 2;
-const BLOCK: usize = 512;
 const QUEUE: u32 = (BLOCK * CHANNELS * size_of::<i16>() * 3) as u32;
 const POLL: Duration = Duration::from_millis(4);
-
-struct Wave {
-    reader: hound::WavReader<BufReader<File>>,
-    offset: i64,
-    gain: f32,
-}
-
-impl Wave {
-    fn open(track: Track) -> Result<Self> {
-        let reader = hound::WavReader::open(&track.path)
-            .with_context(|| format!("音声を開けません ({})", track.name))?;
-        let spec = reader.spec();
-        ensure!(
-            spec.channels == CHANNELS as u16
-                && spec.sample_rate == RATE as u32
-                && spec.sample_format == hound::SampleFormat::Int
-                && spec.bits_per_sample == 16,
-            "ステレオ 48 kHz PCM s16le が必要です ({})",
-            track.name
-        );
-        Ok(Self {
-            reader,
-            offset: track.offset_us * RATE / SECOND,
-            gain: track.gain as f32,
-        })
-    }
-
-    fn mix(&mut self, first: i64, count: usize, output: &mut [f32]) -> Result<()> {
-        let source = first - self.offset;
-        let begin = source.max(0);
-        let end = (source + count as i64).min(i64::from(self.reader.duration()));
-        if begin >= end || self.gain == 0.0 {
-            return Ok(());
-        }
-        self.reader.seek(begin as u32)?;
-        let skip = (begin - source) as usize * CHANNELS;
-        let samples = (end - begin) as usize * CHANNELS;
-        for (out, input) in output[skip..skip + samples]
-            .iter_mut()
-            .zip(self.reader.samples::<i16>())
-        {
-            *out += f32::from(input?) * self.gain;
-        }
-        Ok(())
-    }
-}
-
-fn mix_block(waves: &mut [Wave], first: i64, frames: usize) -> Result<[i16; BLOCK * CHANNELS]> {
-    let mut mixed = [0.0; BLOCK * CHANNELS];
-    for wave in waves {
-        wave.mix(first, frames, &mut mixed)?;
-    }
-    let mut output = [0; BLOCK * CHANNELS];
-    for (out, sample) in output.iter_mut().zip(mixed) {
-        *out = sample
-            .clamp(f32::from(i16::MIN), f32::from(i16::MAX))
-            .round() as i16;
-    }
-    Ok(output)
-}
-
-fn first_sample(position_us: i64) -> i64 {
-    (position_us * RATE + SECOND - 1) / SECOND
-}
-
-pub(crate) fn write_export_mix(
-    tracks: Vec<Track>,
-    range: ClipRange,
-    mut output: impl Write,
-) -> Result<()> {
-    let mut waves = tracks
-        .into_iter()
-        .map(Wave::open)
-        .collect::<Result<Vec<_>>>()?;
-    let end = first_sample(range.source_end_us);
-    let mut first = first_sample(range.source_start_us);
-    let mut bytes = [0; BLOCK * CHANNELS * size_of::<i16>()];
-    while first < end {
-        let frames = (end - first).min(BLOCK as i64) as usize;
-        let mixed = mix_block(&mut waves, first, frames)?;
-        let byte_count = frames * CHANNELS * size_of::<i16>();
-        for (chunk, sample) in bytes[..byte_count]
-            .as_chunks_mut::<2>()
-            .0
-            .iter_mut()
-            .zip(mixed)
-        {
-            *chunk = sample.to_le_bytes();
-        }
-        output.write_all(&bytes[..byte_count])?;
-        first += frames as i64;
-    }
-    Ok(())
-}
 
 enum Command {
     Set { epoch: u64, position: Option<i64> },
