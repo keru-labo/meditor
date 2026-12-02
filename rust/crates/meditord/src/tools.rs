@@ -711,11 +711,12 @@ fn handle_read_timeline_window(mcp: &McpProposalService<'_>, args: &Value) -> To
 
     let mut matching_subtitles = Vec::new();
     if include_set.contains("subtitles") {
-        for caption in &project.captions {
+        for (row, caption) in project.captions.iter().enumerate() {
             let (tl_start, tl_end, src_start, src_end) =
                 media::caption_times(&project, clip, caption);
             if tl_start < range_us[1] && tl_end > range_us[0] {
                 matching_subtitles.push(json!({
+                    "row": row,
                     "id": caption.id,
                     "speaker": caption.speaker,
                     "text": caption.text,

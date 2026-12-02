@@ -25,9 +25,10 @@ use anyhow::{Result, bail, ensure};
 use meditor_core::{
     history::Edit,
     human_review::HumanReviewController,
-    project::Project,
+    project::{ClipRange, Project},
     proposal::{
-        AnnotationTarget, DataDisclosurePolicy, EditingSession, McpProposalService, ProposalId,
+        AnnotationStatus, AnnotationTarget, DataDisclosurePolicy, EditingSession,
+        McpProposalService, Proposal, ProposalId, linear_gain_to_db,
     },
 };
 use serde_json::{Value, json};
@@ -369,6 +370,38 @@ fn dispatch_rpc(
             ))
         }
         // Human-only review RPCs for the Phase 2 check UI; never exposed on MCP.
+        "human.list_proposals" => {
+            let only_open = params
+                .get("only_open")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let guard = shared.lock().expect("daemon state lock");
+            let clip = guard
+                .session
+                .project()
+                .playback_range(guard.session.duration_us());
+            let open_annotation_count = guard
+                .session
+                .annotations()
+                .iter()
+                .filter(|ann| ann.status == AnnotationStatus::Open)
+                .count();
+            let proposals: Vec<Value> = guard
+                .session
+                .proposals()
+                .iter()
+                .filter(|proposal| !only_open || proposal.status.is_open())
+                .map(|proposal| serialize_proposal_for_ui(proposal, guard.session.project(), clip))
+                .collect();
+            Some(RpcResponse::ok(
+                id,
+                json!({
+                    "revision": guard.session.revision().number.0,
+                    "open_annotation_count": open_annotation_count,
+                    "proposals": proposals,
+                }),
+            ))
+        }
         "human.accept_proposal" => {
             let Some(pid) = params.get("proposal_id").and_then(Value::as_str) else {
                 return Some(RpcResponse::err(
@@ -476,9 +509,13 @@ fn dispatch_rpc(
                         "changed": true,
                         "revision": rev.number.0,
                         "state_digest": rev.state_digest.0,
+                        "actor": "human",
                     }),
                 )),
-                Ok(None) => Some(RpcResponse::ok(id, json!({ "changed": false }))),
+                Ok(None) => Some(RpcResponse::ok(
+                    id,
+                    json!({ "changed": false, "actor": "human" }),
+                )),
                 Err(err) => {
                     let tool_err = ToolError::from_proposal_error(err);
                     Some(RpcResponse::err(
@@ -506,6 +543,170 @@ pub fn validate_project_path(path: &Path) -> Result<()> {
         path.display()
     );
     Ok(())
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn serialize_proposal_for_ui(proposal: &Proposal, committed: &Project, clip: ClipRange) -> Value {
+    let changes: Vec<Value> = proposal
+        .operations
+        .iter()
+        .enumerate()
+        .map(|(operation_index, edit)| describe_edit_change(operation_index, edit, committed, clip))
+        .collect();
+    let evidence = proposal.evidence.as_ref().map(|ev| {
+        json!({
+            "evidence_id": ev.id.0,
+            "proposal_version": ev.proposal_version,
+            "base_revision": ev.base_revision.0,
+            "overall_status": ev.overall_status,
+            "review_hotspots_us": ev.review_hotspots_us,
+            "results": ev.results.iter().map(|r| {
+                json!({
+                    "kind": r.kind,
+                    "status": r.status,
+                    "detail": r.detail,
+                    "metrics": r.metrics,
+                })
+            }).collect::<Vec<_>>(),
+        })
+    });
+    json!({
+        "proposal_id": proposal.id.0,
+        "proposal_version": proposal.version,
+        "status": proposal.status,
+        "base_revision": proposal.base_revision.0,
+        "summary": proposal.summary,
+        "rationale": proposal.rationale,
+        "review_note": proposal.review_note,
+        "focus_timestamps_us": proposal.focus_timestamps_us,
+        "annotation_ids": proposal.annotation_ids.iter().map(|a| a.0.clone()).collect::<Vec<_>>(),
+        "reject_reason": proposal.reject_reason,
+        "committed_revision": proposal.committed_revision.map(|r| r.0),
+        "changes": changes,
+        "evidence": evidence,
+    })
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn describe_edit_change(
+    operation_index: usize,
+    edit: &Edit,
+    committed: &Project,
+    clip: ClipRange,
+) -> Value {
+    let format_sec = |us: i64| format!("{:.2}s", us as f64 / 1_000_000.0);
+    match edit {
+        Edit::Caption {
+            row,
+            id,
+            speaker,
+            text,
+        } => {
+            let current = committed.captions.get(*row).filter(|c| c.id == *id);
+            let target_ts = current
+                .map(|c| media::caption_times(committed, clip, c).0)
+                .unwrap_or(0);
+            let before = current
+                .map(|c| format!("{}: {}", c.speaker, c.text))
+                .unwrap_or_default();
+            json!({
+                "operation_index": operation_index,
+                "kind": "caption",
+                "target_label": format!("字幕 {id}"),
+                "target_timestamp_us": target_ts,
+                "before": before,
+                "after": format!("{speaker}: {text}"),
+            })
+        }
+        Edit::CaptionTiming {
+            row,
+            id,
+            start_us,
+            end_us,
+        } => {
+            let current = committed.captions.get(*row).filter(|c| c.id == *id);
+            let to_tl = |us: i64| {
+                if committed.captions_use_source_time {
+                    (us - clip.source_start_us).max(0)
+                } else {
+                    us
+                }
+            };
+            let after_tl_start = to_tl(*start_us);
+            let after_tl_end = to_tl(*end_us);
+            let before = current
+                .map(|c| {
+                    let (b_start, b_end, _, _) = media::caption_times(committed, clip, c);
+                    format!("{} - {}", format_sec(b_start), format_sec(b_end))
+                })
+                .unwrap_or_default();
+            json!({
+                "operation_index": operation_index,
+                "kind": "caption_timing",
+                "target_label": format!("字幕 {id}"),
+                "target_timestamp_us": after_tl_start,
+                "before": before,
+                "after": format!("{} - {}", format_sec(after_tl_start), format_sec(after_tl_end)),
+            })
+        }
+        Edit::AudioTrackGain {
+            track_index,
+            track_name,
+            gain,
+        } => {
+            let before_db = committed
+                .audio
+                .get(*track_index)
+                .map(|t| linear_gain_to_db(t.gain))
+                .unwrap_or(0.0);
+            let after_db = linear_gain_to_db(*gain);
+            json!({
+                "operation_index": operation_index,
+                "kind": "audio_track_gain",
+                "target_label": format!("音声 {track_name}"),
+                "target_timestamp_us": 0,
+                "before": format!("{before_db:+.1} dB"),
+                "after": format!("{after_db:+.1} dB"),
+            })
+        }
+        Edit::Clip(range) | Edit::ClipWithCaptionBasis { range, .. } => {
+            let before = committed
+                .clip
+                .map(|r| {
+                    format!(
+                        "{} - {}",
+                        format_sec(r.source_start_us),
+                        format_sec(r.source_end_us)
+                    )
+                })
+                .unwrap_or_else(|| "全尺".to_owned());
+            let after = range
+                .map(|r| {
+                    format!(
+                        "{} - {}",
+                        format_sec(r.source_start_us),
+                        format_sec(r.source_end_us)
+                    )
+                })
+                .unwrap_or_else(|| "全尺".to_owned());
+            json!({
+                "operation_index": operation_index,
+                "kind": "clip",
+                "target_label": "クリップ範囲",
+                "target_timestamp_us": 0,
+                "before": before,
+                "after": after,
+            })
+        }
+        Edit::SubtitleStyle(_) => json!({
+            "operation_index": operation_index,
+            "kind": "subtitle_style",
+            "target_label": "字幕スタイル",
+            "target_timestamp_us": 0,
+            "before": "現在スタイル",
+            "after": "更新スタイル",
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -655,6 +856,171 @@ mod tests {
         assert_eq!(meta["layout"], "contact_sheet");
         assert_eq!(meta["frames"].as_array().unwrap().len(), 2);
         assert_eq!(meta["frames"][0]["active_subtitles"][0]["id"], "sub_01");
+
+        handle.stop();
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn human_list_proposals_returns_changes_and_evidence_without_exposing_on_mcp() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let project_path = create_test_fixture(dir.path())?;
+        let socket_path = dir.path().join("meditor_list_proposals.sock");
+        let state =
+            LoadedDaemonSession::open(&project_path, None, DataDisclosurePolicy::default())?;
+        let mut handle = spawn_daemon(state, socket_path.clone())?;
+
+        // Verify MCP tools still exclude human.* and accept.
+        let tools_resp = call_unix_rpc(&socket_path, "mcp.tools.list", json!({}))?;
+        let tools = tools_resp.result.unwrap()["tools"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(!tools.iter().any(|t| {
+            let name = t["name"].as_str().unwrap_or("");
+            name.contains("accept") || name.starts_with("human.")
+        }));
+
+        // Inspect state + timeline window to confirm row index is returned.
+        let state_resp = call_unix_rpc(
+            &socket_path,
+            "mcp.tools.call",
+            json!({ "name": "inspect_project_state", "arguments": {} }),
+        )?;
+        let state_json: Value = serde_json::from_str(
+            state_resp.result.unwrap()["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )?;
+        let digest = state_json["state_digest"].as_str().unwrap().to_owned();
+
+        let window_resp = call_unix_rpc(
+            &socket_path,
+            "mcp.tools.call",
+            json!({ "name": "read_timeline_window", "arguments": { "range_us": [0, 4 * SECOND] } }),
+        )?;
+        let window_json: Value = serde_json::from_str(
+            window_resp.result.unwrap()["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )?;
+        assert_eq!(window_json["subtitles"][0]["row"], 0);
+
+        // Add an annotation, stage + verify + submit a proposal.
+        let ann_resp = call_unix_rpc(
+            &socket_path,
+            "human.add_annotation",
+            json!({
+                "target": { "kind": "subtitle", "subtitle_id": "sub_01" },
+                "comment": "開始が早い",
+                "attached_context": { "onset_delta_us": -300_000 }
+            }),
+        )?;
+        let ann_id = ann_resp.result.unwrap()["annotation_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let prop_resp = call_unix_rpc(
+            &socket_path,
+            "mcp.tools.call",
+            json!({
+                "name": "propose_edits",
+                "arguments": {
+                    "base_revision": 1,
+                    "expected_digests": { "timeline": digest },
+                    "summary": "字幕開始を 1.50s へ補正",
+                    "rationale": "発話立ち上がりに合わせる",
+                    "annotation_ids": [ann_id],
+                    "operations": [
+                        { "op": "subtitle.update", "subtitle_id": "sub_01", "start_us": 1_500_000, "end_us": 3_000_000 },
+                        { "op": "audio.set_track_gain", "track_id": "voice", "gain_db": -2.0 }
+                    ]
+                }
+            }),
+        )?;
+        let prop_json: Value = serde_json::from_str(
+            prop_resp.result.unwrap()["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )?;
+        let proposal_id = prop_json["proposal_id"].as_str().unwrap().to_owned();
+
+        let verify_resp = call_unix_rpc(
+            &socket_path,
+            "mcp.tools.call",
+            json!({
+                "name": "verify_proposal",
+                "arguments": {
+                    "proposal_id": proposal_id,
+                    "checks": [{ "kind": "subtitle_overlap_and_layout" }]
+                }
+            }),
+        )?;
+        let verify_json: Value = serde_json::from_str(
+            verify_resp.result.unwrap()["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )?;
+        let evidence_id = verify_json["evidence_id"].as_str().unwrap().to_owned();
+
+        let _ = call_unix_rpc(
+            &socket_path,
+            "mcp.tools.call",
+            json!({
+                "name": "submit_proposal_for_review",
+                "arguments": {
+                    "proposal_id": proposal_id,
+                    "evidence_id": evidence_id,
+                    "review_note": "確認してください",
+                    "focus_timestamps_us": [1_500_000]
+                }
+            }),
+        )?;
+
+        let list_resp = call_unix_rpc(
+            &socket_path,
+            "human.list_proposals",
+            json!({ "only_open": true }),
+        )?;
+        assert!(
+            list_resp.error.is_none(),
+            "human.list_proposals returned error: {:?}",
+            list_resp.error
+        );
+        let list_result = list_resp.result.unwrap();
+        assert_eq!(list_result["open_annotation_count"], 1);
+        let proposals = list_result["proposals"].as_array().unwrap();
+        assert_eq!(proposals.len(), 1);
+        assert_eq!(proposals[0]["proposal_id"], proposal_id);
+        assert_eq!(proposals[0]["status"], "pending_review");
+        assert_eq!(proposals[0]["review_note"], "確認してください");
+        assert_eq!(proposals[0]["changes"].as_array().unwrap().len(), 2);
+        assert_eq!(proposals[0]["changes"][0]["kind"], "caption_timing");
+        assert_eq!(proposals[0]["changes"][0]["target_timestamp_us"], 1_500_000);
+        assert_eq!(proposals[0]["changes"][1]["kind"], "audio_track_gain");
+        assert_eq!(proposals[0]["evidence"]["overall_status"], "pass");
+
+        let direct_resp = call_unix_rpc(
+            &socket_path,
+            "human.apply_direct_edit",
+            json!({
+                "edit": {
+                    "kind": "caption_timing",
+                    "value": {
+                        "row": 0,
+                        "id": "sub_01",
+                        "start_us": 1_300_000,
+                        "end_us": 3_000_000
+                    }
+                }
+            }),
+        )?;
+        let direct_result = direct_resp.result.unwrap();
+        assert_eq!(direct_result["changed"], true);
+        assert_eq!(direct_result["revision"], 2);
+        assert_eq!(direct_result["actor"], "human");
 
         handle.stop();
         Ok(())
