@@ -521,6 +521,7 @@ enum ObservedTarget {
     Caption(usize),
     Clip,
     SubtitleStyle,
+    AudioTrack(usize),
 }
 
 impl From<EditTarget> for ObservedTarget {
@@ -529,6 +530,7 @@ impl From<EditTarget> for ObservedTarget {
             EditTarget::Caption(row) => Self::Caption(row),
             EditTarget::Clip => Self::Clip,
             EditTarget::SubtitleStyle => Self::SubtitleStyle,
+            EditTarget::AudioTrack(index) => Self::AudioTrack(index),
         }
     }
 }

@@ -392,4 +392,98 @@ mod tests {
                 .any(|tool| tool.contains("accept"))
         );
     }
+
+    #[test]
+    fn caption_timing_and_audio_gain_edits_support_digest_and_undo() {
+        use crate::project::Track;
+        use crate::proposal::{db_to_linear_gain, linear_gain_to_db};
+
+        let mut project = Project::new(
+            "recording.mp4".into(),
+            vec![Track {
+                path: "voice.wav".into(),
+                name: "voice".into(),
+                offset_us: 0,
+                gain: 1.0,
+            }],
+        )
+        .unwrap();
+        project.captions.push(Caption {
+            id: "sub_104".into(),
+            start_us: 12_220_000,
+            end_us: 13_980_000,
+            speaker: "話者A".into(),
+            text: "ボス戦".into(),
+        });
+        let mut session = EditingSession::new(project, DURATION);
+        let initial_digest = session.revision().state_digest.clone();
+        let target_gain = db_to_linear_gain(-3.0).unwrap();
+        assert!((linear_gain_to_db(target_gain) - (-3.0)).abs() < 1e-6);
+        assert!(db_to_linear_gain(20.0).is_err());
+
+        let proposal_id = {
+            let mut mcp = McpProposalService::new(&mut session);
+            let rev = mcp.current_revision().number;
+            let digests = mcp.expected_digests_for(&["sub_104"], &["voice"]);
+            let id = mcp
+                .propose_edits(ProposeEditsRequest {
+                    base_revision: rev,
+                    expected_digests: digests,
+                    summary: "字幕時刻とゲイン調整".into(),
+                    rationale: "立ち上がり合わせと音割れ抑制".into(),
+                    annotation_ids: Vec::new(),
+                    operations: vec![
+                        Edit::CaptionTiming {
+                            row: 0,
+                            id: "sub_104".into(),
+                            start_us: 12_520_000,
+                            end_us: 13_980_000,
+                        },
+                        Edit::AudioTrackGain {
+                            track_index: 0,
+                            track_name: "voice".into(),
+                            gain: target_gain,
+                        },
+                    ],
+                })
+                .unwrap()
+                .id
+                .clone();
+            let staged = mcp.preview_proposal(&id).unwrap();
+            assert_eq!(staged.captions[0].start_us, 12_520_000);
+            assert!((staged.audio[0].gain - target_gain).abs() < 1e-9);
+            let ev = mcp
+                .record_verification(&id, VerificationStatus::Pass, Vec::new(), Vec::new())
+                .unwrap()
+                .id
+                .clone();
+            mcp.submit_proposal_for_review(&id, &ev, "確認", Vec::new())
+                .unwrap();
+            id
+        };
+
+        let outcome = HumanReviewController::new(&mut session)
+            .accept_proposal(&proposal_id)
+            .unwrap();
+        assert_eq!(
+            outcome.applied_targets,
+            vec![EditTarget::Caption(0), EditTarget::AudioTrack(0)]
+        );
+        assert_ne!(session.revision().state_digest, initial_digest);
+        assert_eq!(session.project().captions[0].start_us, 12_520_000);
+        assert!((session.project().audio[0].gain - target_gain).abs() < 1e-9);
+
+        let mut ui = HumanReviewController::new(&mut session);
+        assert!(matches!(
+            ui.undo().unwrap(),
+            Some((_, EditTarget::AudioTrack(0)))
+        ));
+        assert!(matches!(
+            ui.undo().unwrap(),
+            Some((_, EditTarget::Caption(0)))
+        ));
+        assert_eq!(session.project().captions[0].start_us, 12_220_000);
+        assert_eq!(session.project().audio[0].gain, 1.0);
+        assert_eq!(session.revision().state_digest, initial_digest);
+    }
 }
