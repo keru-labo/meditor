@@ -1,5 +1,3 @@
-//! `meditord` binary entrypoint.
-
 #![forbid(unsafe_code)]
 
 use anyhow::{Context, Result, bail};

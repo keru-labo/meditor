@@ -1,5 +1,4 @@
-//! FFmpeg/ffprobe-backed perception and measurement engine for video frames,
-//! BS.1770-4 / EBU R128 audio loudness, and PCM waveform/speech onset analysis.
+//! FFmpeg/ffprobe video frame, BS.1770-4 / EBU R128 loudness, and waveform measurement.
 
 use anyhow::{Context, Result, bail, ensure};
 use meditor_core::{
@@ -695,8 +694,6 @@ pub struct LoudnessParams<'a> {
     pub clipping_threshold_dbtp: f64,
 }
 
-/// Measures ITU-R BS.1770-4 / EBU R128 loudness and clipping spans by actually rendering
-/// the target project's tracks through FFmpeg's floating-point `volume` / `amix` / `loudnorm` / `ebur128` filters.
 pub fn measure_audio_loudness(
     project: &Project,
     duration_us: i64,
@@ -709,7 +706,6 @@ pub fn measure_audio_loudness(
 
     let selected = select_scope_tracks(project, params.scope)?;
 
-    // Pass 1: ITU-R BS.1770-4 / EBU R128 via FFmpeg loudnorm (print_format=json).
     let (mut loudnorm_cmd, mixed_label) =
         build_audio_render_command(project, &selected, src_start, win_len_us)?;
     let loudnorm_graph =
@@ -723,7 +719,6 @@ pub fn measure_audio_loudness(
     let loudnorm_stderr = String::from_utf8_lossy(&loudnorm_out.stderr);
     let ln = parse_loudnorm_json(&loudnorm_stderr)?;
 
-    // Pass 2: ebur128 time-series + float32 PCM for exact sample peak, noise floor, and clipping spans.
     let (mut detail_cmd, mixed_label_2) =
         build_audio_render_command(project, &selected, src_start, win_len_us)?;
     let detail_graph = format!(
@@ -848,9 +843,6 @@ pub struct WaveformParams<'a> {
     pub compare_subtitle_ids: &'a [String],
 }
 
-/// Decodes rendered target audio to 16 kHz mono s16le via FFmpeg and computes
-/// waveform envelope bins (<= 200), silence segments, speech onset segments, and
-/// optional subtitle onset/offset alignment deltas.
 pub fn analyze_waveform_and_speech(
     project: &Project,
     duration_us: i64,
@@ -901,7 +893,6 @@ pub fn analyze_waveform_and_speech(
         });
     }
 
-    // Fine 10ms energy frames for speech onset and silence detection.
     const FRAME_MS: i64 = 10;
     const FRAME_SAMPLES: usize = 160;
     let frame_levels: Vec<(f64, f64)> = samples
@@ -1096,8 +1087,8 @@ fn select_scope_tracks<'a>(project: &'a Project, scope: &str) -> Result<Selected
     Ok(SelectedAudio::Tracks(vec![track]))
 }
 
-/// Builds an FFmpeg command whose filter_complex ends with a labeled `[mixed]` float32 48 kHz stereo stream.
-/// Returns `(command_prefix, existing_filter_prefix_ending_with_[mixed])` so callers can append downstream filters.
+/// Returns `(cmd, filter_prefix)` where `filter_prefix` ends with `[mixed]` (float32 48 kHz stereo)
+/// so callers can append downstream filters.
 fn build_audio_render_command(
     project: &Project,
     selected: &SelectedAudio<'_>,

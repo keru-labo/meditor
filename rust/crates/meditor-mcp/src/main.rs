@@ -1,5 +1,3 @@
-//! `meditor-mcp` stdio MCP bridge binary entrypoint.
-
 #![forbid(unsafe_code)]
 
 use anyhow::{Context, Result, bail};

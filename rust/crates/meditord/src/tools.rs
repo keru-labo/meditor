@@ -1,10 +1,7 @@
-//! MCP tool schema registry and dispatcher.
+//! MCP tool definitions and dispatcher.
 //!
-//! # Authority boundary
-//!
-//! This module imports ONLY [`McpProposalService`] and read-only media helpers.
-//! It intentionally NEVER imports `meditor_core::human_review::HumanReviewController`,
-//! guaranteeing at compile time that no MCP tool can accept or reject a proposal.
+//! Imports [`McpProposalService`] instead of `HumanReviewController` so no MCP tool can
+//! accept or reject a proposal at compile time.
 
 use crate::media::{
     self, CompareFramesParams, FrameInspectParams, ImageFormat, LOUDNESS_STANDARD, LoudnessParams,
@@ -31,15 +28,6 @@ use std::{
 const DEFAULT_PAGE_LIMIT: usize = 100;
 const MAX_PAGE_LIMIT: usize = 200;
 
-/// MCP `CallToolResult` content block.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ToolContent {
-    Text { text: String },
-    Image { data: String, mime_type: String },
-}
-
-/// Wire format for MCP `tools/call` responses.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ToolCallOutput {
     pub content: Vec<Value>,
@@ -164,8 +152,7 @@ impl ToolError {
     }
 }
 
-/// Authoritative MCP tool definitions matching [`McpProposalService::EXPOSED_TOOLS`].
-/// Never exposes `accept_proposal` or any human review commit operation.
+/// Matches [`McpProposalService::EXPOSED_TOOLS`]; never exposes `accept_proposal`.
 pub fn tool_definitions() -> Vec<Value> {
     vec![
         tool_def(

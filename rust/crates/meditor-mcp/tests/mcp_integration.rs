@@ -1,6 +1,3 @@
-//! End-to-end integration tests exercising the real `meditor-mcp` stdio binary
-//! with automatic headless `meditord` startup and real FFmpeg-generated fixtures.
-
 #![cfg(unix)]
 
 use anyhow::{Context, Result, ensure};
@@ -217,9 +214,8 @@ fn ensure_meditord_bin() -> Result<PathBuf> {
     Ok(executable)
 }
 
-/// Generates a 5s testsrc MP4 and a 5s 48kHz stereo WAV containing silence [0..1.5s),
-/// a speech-like burst with clipping-level peaks [1.5..3.5s), and trailing silence [3.5..5.0s).
-/// Subtitle `sub_104` intentionally starts 300ms early at 1.2s, and track gain is +3.52 dB (1.5x).
+/// Fixture with speech onset at 1.5s, `sub_104` starting 300ms early at 1.2s,
+/// and gain 1.5 (+3.52 dB) to trigger clipping.
 fn create_mcp_fixture(dir: &Path) -> Result<PathBuf> {
     let video_path = dir.join("boss_fight.mp4");
     let status = Command::new(ffmpeg_on_path()?)
@@ -654,7 +650,6 @@ fn mcp_enforces_atomic_validation_policy_denial_stale_reference_and_update_disca
     assert!(!is_err);
     assert_eq!(discarded["status"], "discarded");
 
-    // Advance revision through the human-only daemon RPC, then verify MCP receives STALE_REFERENCE.
     let direct = call_unix_rpc(
         &socket_path,
         "human.apply_direct_edit",

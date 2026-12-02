@@ -30,7 +30,6 @@ impl Default for DataDisclosurePolicy {
     }
 }
 
-/// Converts a decibel gain adjustment into the linear gain factor stored on [`Track`].
 /// Accepts `-96.0..=12.0` dB so the resulting linear factor stays within `Project::validate`'s
 /// `0.0..=4.0` range.
 pub fn db_to_linear_gain(gain_db: f64) -> Result<f64, String> {
@@ -46,7 +45,7 @@ pub fn db_to_linear_gain(gain_db: f64) -> Result<f64, String> {
     Ok(linear)
 }
 
-/// Converts a linear [`Track`] gain factor into a finite JSON-safe decibel value.
+/// Clamps non-finite and near-zero gains to `-96.0` dB so the result is finite and JSON-safe.
 pub fn linear_gain_to_db(gain: f64) -> f64 {
     if !gain.is_finite() || gain <= 1e-5 {
         -96.0

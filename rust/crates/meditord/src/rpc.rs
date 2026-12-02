@@ -16,10 +16,8 @@ use std::{
     os::unix::net::UnixStream,
 };
 
-/// Error returned on non-Unix platforms where Phase 1 Unix-domain-socket IPC is unavailable.
 pub const UNSUPPORTED_TRANSPORT_ERROR: &str = "Phase 1 local IPC transport is Unix-domain-socket only; Windows Named Pipe support is future work";
 
-/// Fails fast on non-Unix targets where Phase 1 local IPC transport is unsupported.
 pub fn ensure_transport_supported() -> Result<()> {
     #[cfg(unix)]
     {
@@ -91,8 +89,6 @@ impl RpcResponse {
     }
 }
 
-/// Resolves the default Unix domain socket path for `meditord`.
-/// Precedence: explicit override -> `MEDITOR_SOCKET` env -> `$XDG_RUNTIME_DIR/meditor.sock` -> temp fallback.
 pub fn resolve_socket_path(explicit: Option<&Path>) -> PathBuf {
     if let Some(path) = explicit {
         return path.to_path_buf();
@@ -111,7 +107,6 @@ pub fn resolve_socket_path(explicit: Option<&Path>) -> PathBuf {
     env::temp_dir().join("meditor.sock")
 }
 
-/// Sends a single newline-delimited JSON-RPC 2.0 request to `meditord` over a Unix socket.
 #[cfg(unix)]
 pub fn call_unix_rpc(socket_path: &Path, method: &str, params: Value) -> Result<RpcResponse> {
     let mut stream = UnixStream::connect(socket_path).with_context(|| {

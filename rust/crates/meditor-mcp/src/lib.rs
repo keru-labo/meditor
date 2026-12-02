@@ -1,15 +1,7 @@
-//! `meditor-mcp` — thin stdio MCP bridge connecting external AI agents to `meditord`.
+//! Stdio MCP bridge between external clients and `meditord`.
 //!
-//! Speaks newline-delimited JSON-RPC 2.0 over stdin/stdout implementing the MCP
-//! `2025-03-26` protocol surface (`initialize`, `notifications/initialized`, `ping`,
-//! `tools/list`, `tools/call`). Connects to a running `meditord` Unix domain socket
-//! and transparently auto-spawns a headless `meditord` when none is running.
-//!
-//! # Authority boundary
-//!
-//! `meditor-mcp` forwards only the read-only, staging, and verification tools in
-//! [`McpProposalService::EXPOSED_TOOLS`]. Proposal acceptance (`accept`) is never
-//! exposed and cannot be invoked through this bridge.
+//! Forwards only the tools in [`McpProposalService::EXPOSED_TOOLS`]; proposal acceptance
+//! (`accept`) is never exposed through this bridge.
 
 #![forbid(unsafe_code)]
 
@@ -55,9 +47,7 @@ pub struct BridgeConfig {
     pub shutdown_daemon_on_exit: bool,
 }
 
-/// Ensures `meditord` is reachable on `config.socket_path`, spawning it headless if needed.
-/// Returns `Ok(Some(child))` when this process spawned the daemon, or `Ok(None)` when
-/// connecting to an already-running daemon.
+/// Returns `Ok(Some(child))` if this call spawned `meditord`, or `Ok(None)` if it was already running.
 #[cfg(unix)]
 pub fn ensure_daemon_running(config: &BridgeConfig) -> Result<Option<Child>> {
     if call_unix_rpc(&config.socket_path, "daemon.ping", json!({})).is_ok() {
@@ -107,7 +97,6 @@ pub fn ensure_daemon_running(config: &BridgeConfig) -> Result<Option<Child>> {
     )
 }
 
-/// Fails fast on non-Unix platforms because Phase 1 transport is Unix-domain-socket only.
 #[cfg(not(unix))]
 pub fn ensure_daemon_running(_config: &BridgeConfig) -> Result<Option<Child>> {
     bail!(UNSUPPORTED_TRANSPORT_ERROR)
@@ -134,7 +123,6 @@ fn resolve_daemon_bin(explicit: Option<&Path>) -> PathBuf {
     PathBuf::from(format!("meditord{}", env::consts::EXE_SUFFIX))
 }
 
-/// Runs the newline-delimited MCP JSON-RPC 2.0 loop reading from `reader` and writing to `writer`.
 pub fn serve_stdio<R: BufRead, W: Write>(
     config: &BridgeConfig,
     reader: R,

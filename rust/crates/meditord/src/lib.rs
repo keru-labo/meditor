@@ -1,23 +1,7 @@
-//! `meditord` — local editing core daemon for meditor (DESIGN.md §1.3).
+//! Local editing core daemon for meditor (DESIGN.md §1.3).
 //!
-//! # Project opening model (Phase 1 MVP)
-//!
-//! A `meditord` process opens a single v1/v2 project JSON passed via `--project <path>`
-//! (or `MEDITOR_PROJECT`). Its `project_id` is derived from the project file stem
-//! (sanitized to ASCII alphanumerics, `-`, `_`), and can be overridden with
-//! `--project-id <id>` (or `MEDITOR_PROJECT_ID`).
-//!
-//! # Local IPC endpoint
-//!
-//! `meditord` listens on a local-only Unix domain socket (`0o600` permissions) at
-//! `--socket <path>` / `MEDITOR_SOCKET` / `$XDG_RUNTIME_DIR/meditor.sock` and serves
-//! newline-delimited JSON-RPC 2.0 requests.
-//!
-//! - `mcp.tools.list` and `mcp.tools.call` are routed strictly through
-//!   [`meditor_core::proposal::McpProposalService`]; approval (`accept`) is never exposed.
-//! - `human.*` internal RPCs (`human.accept_proposal`, `human.reject_proposal`,
-//!   `human.add_annotation`, `human.apply_direct_edit`) are reserved for the Phase 2
-//!   human check UI and are completely separate from the MCP tool surface.
+//! `mcp.*` RPCs route through [`meditor_core::proposal::McpProposalService`] and never expose
+//! proposal acceptance. `human.*` RPCs are reserved for the Phase 2 check UI.
 
 #![forbid(unsafe_code)]
 
@@ -159,7 +143,6 @@ impl Drop for DaemonHandle {
     }
 }
 
-/// Binds the Unix domain socket and starts serving JSON-RPC 2.0 requests in a background thread.
 #[cfg(unix)]
 pub fn spawn_daemon(state: LoadedDaemonSession, socket_path: PathBuf) -> Result<DaemonHandle> {
     let listener = bind_unix_socket(&socket_path)?;
@@ -179,13 +162,11 @@ pub fn spawn_daemon(state: LoadedDaemonSession, socket_path: PathBuf) -> Result<
     })
 }
 
-/// Fails fast on non-Unix platforms because Phase 1 transport is Unix-domain-socket only.
 #[cfg(not(unix))]
 pub fn spawn_daemon(_state: LoadedDaemonSession, _socket_path: PathBuf) -> Result<DaemonHandle> {
     bail!(UNSUPPORTED_TRANSPORT_ERROR)
 }
 
-/// Runs the daemon blocking on the current thread until `daemon.shutdown` is received.
 #[cfg(unix)]
 pub fn run_daemon_blocking(state: LoadedDaemonSession, socket_path: &Path) -> Result<()> {
     let listener = bind_unix_socket(socket_path)?;
@@ -196,7 +177,6 @@ pub fn run_daemon_blocking(state: LoadedDaemonSession, socket_path: &Path) -> Re
     Ok(())
 }
 
-/// Fails fast on non-Unix platforms because Phase 1 transport is Unix-domain-socket only.
 #[cfg(not(unix))]
 pub fn run_daemon_blocking(_state: LoadedDaemonSession, _socket_path: &Path) -> Result<()> {
     bail!(UNSUPPORTED_TRANSPORT_ERROR)
@@ -388,7 +368,7 @@ fn dispatch_rpc(
                 serde_json::to_value(output).expect("tool output serializes"),
             ))
         }
-        // Internal human-only review RPCs (Phase 2 check UI surface, never exposed on MCP).
+        // Human-only review RPCs for the Phase 2 check UI; never exposed on MCP.
         "human.accept_proposal" => {
             let Some(pid) = params.get("proposal_id").and_then(Value::as_str) else {
                 return Some(RpcResponse::err(
@@ -519,7 +499,6 @@ fn dispatch_rpc(
     }
 }
 
-/// Ensures `path` exists as a regular file before opening.
 pub fn validate_project_path(path: &Path) -> Result<()> {
     ensure!(
         path.is_file(),
@@ -566,7 +545,6 @@ mod tests {
             .status()?;
         ensure!(status.success(), "failed to generate test video");
 
-        // 4s stereo 48kHz WAV: silence [0..1.5s), loud burst with near-0dB peak [1.5..3.0s), silence [3.0..4.0s).
         let wav_path = dir.join("voice.wav");
         let spec = hound::WavSpec {
             channels: 2,
@@ -594,7 +572,7 @@ mod tests {
                 path: wav_path,
                 name: "voice".into(),
                 offset_us: 0,
-                gain: 1.5, // +3.52 dB -> clips during burst!
+                gain: 1.5, // +3.52 dB so the burst clips.
             }],
         )?;
         // Subtitle starts 300ms early (1.2s instead of 1.5s speech onset).
