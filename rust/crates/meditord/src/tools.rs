@@ -594,6 +594,8 @@ fn handle_inspect_project_state(
     let project = mcp.project();
     let duration_us = mcp.duration_us();
     let playback_range = project.playback_range(duration_us);
+    let timeline_duration_us = project.timeline_duration_us(duration_us);
+    let effective_clips = project.effective_video_clips(duration_us);
     let revision = mcp.current_revision();
 
     let tracks: Vec<Value> = if include_tracks {
@@ -609,6 +611,7 @@ fn handle_inspect_project_state(
                     "offset_us": track.offset_us,
                     "gain": media::round_n(track.gain, 6),
                     "gain_db": media::round_n(linear_gain_to_db(track.gain), 2),
+                    "muted": project.is_audio_track_muted(&track.name),
                     "digest": compute_track_digest(track).0,
                 })
             })
@@ -616,6 +619,58 @@ fn handle_inspect_project_state(
     } else {
         Vec::new()
     };
+
+    let video_tracks: Vec<Value> = if include_tracks {
+        project
+            .video_tracks
+            .iter()
+            .map(|vt| {
+                json!({
+                    "track_id": vt.id,
+                    "name": vt.name,
+                    "layer": vt.layer,
+                    "muted": vt.muted,
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let clips_summary: Vec<Value> = effective_clips
+        .iter()
+        .map(|clip| {
+            json!({
+                "clip_id": clip.id,
+                "track_id": clip.track_id,
+                "source_start_us": clip.source_start_us,
+                "source_end_us": clip.source_end_us,
+                "timeline_start_us": clip.timeline_start_us,
+                "timeline_end_us": clip.timeline_end_us(),
+                "speed": clip.speed,
+                "transform": clip.transform,
+            })
+        })
+        .collect();
+
+    let audio_clips_summary: Vec<Value> = project
+        .audio_clips
+        .iter()
+        .map(|ac| {
+            json!({
+                "clip_id": ac.id,
+                "track_id": ac.track_id,
+                "source_start_us": ac.source_start_us,
+                "source_end_us": ac.source_end_us,
+                "timeline_start_us": ac.timeline_start_us,
+                "timeline_end_us": ac.timeline_end_us(),
+                "gain": media::round_n(ac.gain, 6),
+                "gain_db": media::round_n(linear_gain_to_db(ac.gain), 2),
+                "fade_in_us": ac.fade_in_us,
+                "fade_out_us": ac.fade_out_us,
+            })
+        })
+        .collect();
 
     let pending_proposals: Vec<Value> = if include_pending {
         mcp.proposals()
@@ -628,6 +683,7 @@ fn handle_inspect_project_state(
                     "status": proposal.status,
                     "base_revision": proposal.base_revision.0,
                     "summary": proposal.summary,
+                    "rollback_of": proposal.rollback_of,
                     "verified": proposal.evidence.as_ref().is_some_and(|e| e.proposal_version == proposal.version && e.overall_status != VerificationStatus::Fail),
                 })
             })
@@ -636,18 +692,53 @@ fn handle_inspect_project_state(
         Vec::new()
     };
 
+    let history_entries: Vec<Value> = mcp
+        .history_entries()
+        .iter()
+        .rev()
+        .take(50)
+        .map(|entry| {
+            json!({
+                "history_entry_id": entry.id,
+                "revision": entry.revision,
+                "actor": entry.actor,
+                "summary": entry.summary,
+                "rollback_of": entry.rollback_of,
+            })
+        })
+        .collect();
+
     let video_name = project
         .video
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
+    let (canvas_w, canvas_h) = project
+        .canvas
+        .output_dimensions(video_info.width, video_info.height);
 
+    let mut warning_messages = Vec::new();
+    if video_info.is_vfr {
+        warning_messages.push(
+            "可変フレームレート (VFR) 動画が検出されました。フレーム精度の検証は元動画または PTS 保証済みプロキシで行ってください。"
+                .to_owned(),
+        );
+    }
+    if video_info.has_edit_list {
+        warning_messages.push(
+            "MP4 編集リスト (elst) が検出されました。シーク時刻と書き出し時刻のズレに注意してください。"
+                .to_owned(),
+        );
+    }
+
+    let first_clip = effective_clips.first();
     ToolCallOutput::ok_json(json!({
         "project_id": project_id,
+        "version": project.version(),
         "revision": revision.number.0,
         "state_digest": revision.state_digest.0,
         "source_duration_us": duration_us,
-        "timeline_duration_us": playback_range.duration(),
+        "timeline_duration_us": timeline_duration_us,
         "video": {
             "file": video_name,
             "width": video_info.width,
@@ -655,26 +746,48 @@ fn handle_inspect_project_state(
             "fps": media::round_n(video_info.fps, 3),
             "duration_us": video_info.duration_us,
             "is_vfr": video_info.is_vfr,
+            "has_edit_list": video_info.has_edit_list,
             "has_proxy": !project.proxy.as_os_str().is_empty(),
             "has_audio_stream": video_info.has_audio_stream,
         },
-        "clip": {
-            "clip_id": "clip_01",
-            "source_start_us": playback_range.source_start_us,
-            "source_end_us": playback_range.source_end_us,
-            "timeline_start_us": 0,
-            "timeline_end_us": playback_range.duration(),
-            "explicit_trim": project.clip.is_some(),
+        "warnings": {
+            "vfr": video_info.is_vfr,
+            "edit_list": video_info.has_edit_list,
+            "messages": warning_messages,
         },
+        "clip": {
+            "clip_id": first_clip.map(|c| c.id.as_str()).unwrap_or("clip_01"),
+            "source_start_us": first_clip.map(|c| c.source_start_us).unwrap_or(playback_range.source_start_us),
+            "source_end_us": first_clip.map(|c| c.source_end_us).unwrap_or(playback_range.source_end_us),
+            "timeline_start_us": first_clip.map(|c| c.timeline_start_us).unwrap_or(0),
+            "timeline_end_us": first_clip.map(|c| c.timeline_end_us()).unwrap_or(playback_range.duration()),
+            "explicit_trim": project.clip.is_some() || !project.video_clips.is_empty(),
+        },
+        "video_tracks": video_tracks,
+        "clips": clips_summary,
+        "audio_clips": audio_clips_summary,
         "tracks": tracks,
         "subtitle_count": project.captions.len(),
         "captions_use_source_time": project.captions_use_source_time,
         "subtitle_style": project.subtitle_style,
+        "speaker_subtitle_style_count": project.speaker_subtitle_styles.len(),
+        "subtitle_style_override_count": project.subtitle_style_overrides.len(),
         "canvas": {
-            "width": video_info.width,
-            "height": video_info.height,
-            "aspect_mode": "source",
+            "width": canvas_w,
+            "height": canvas_h,
+            "aspect_ratio": project.canvas.aspect_ratio.as_str(),
+            "aspect_mode": project.canvas.aspect_ratio.as_str(),
+            "fit_mode": project.canvas.fit_mode,
+            "crop_x": project.canvas.crop_x,
+            "crop_y": project.canvas.crop_y,
+            "background_color": project.canvas.background_color,
         },
+        "processing_graph": {
+            "node_count": project.processing_graph.nodes.len(),
+            "connection_count": project.processing_graph.connections.len(),
+        },
+        "proxy_metadata": project.proxy_metadata,
+        "history_entries": history_entries,
         "pending_proposals": pending_proposals,
     }))
 }
@@ -690,9 +803,10 @@ fn handle_read_timeline_window(mcp: &McpProposalService<'_>, args: &Value) -> To
     };
     let duration_us = mcp.duration_us();
     let clip = project.playback_range(duration_us);
+    let timeline_duration_us = project.timeline_duration_us(duration_us);
     let range_us = match parse_range_us(args, "range_us") {
         Ok(Some(r)) => r,
-        Ok(None) => [0, clip.duration()],
+        Ok(None) => [0, timeline_duration_us],
         Err(e) => return ToolCallOutput::err_json(e),
     };
 
@@ -718,16 +832,25 @@ fn handle_read_timeline_window(mcp: &McpProposalService<'_>, args: &Value) -> To
                 .collect()
         });
 
-    let clips = if include_set.contains("clips") && range_us[0] < clip.duration() && range_us[1] > 0
-    {
-        vec![json!({
-            "clip_id": "clip_01",
-            "source_start_us": clip.source_start_us,
-            "source_end_us": clip.source_end_us,
-            "timeline_start_us": 0,
-            "timeline_end_us": clip.duration(),
-            "speed": 1.0,
-        })]
+    let clips: Vec<Value> = if include_set.contains("clips") {
+        project
+            .effective_video_clips(duration_us)
+            .into_iter()
+            .filter(|c| c.timeline_start_us < range_us[1] && c.timeline_end_us() > range_us[0])
+            .take(MAX_PAGE_LIMIT)
+            .map(|c| {
+                json!({
+                    "clip_id": c.id,
+                    "track_id": c.track_id,
+                    "source_start_us": c.source_start_us,
+                    "source_end_us": c.source_end_us,
+                    "timeline_start_us": c.timeline_start_us,
+                    "timeline_end_us": c.timeline_end_us(),
+                    "speed": c.speed,
+                    "transform": c.transform,
+                })
+            })
+            .collect()
     } else {
         Vec::new()
     };
@@ -738,6 +861,7 @@ fn handle_read_timeline_window(mcp: &McpProposalService<'_>, args: &Value) -> To
             let (tl_start, tl_end, src_start, src_end) =
                 media::caption_times(&project, clip, caption);
             if tl_start < range_us[1] && tl_end > range_us[0] {
+                let resolved_style = project.resolve_caption_style(caption);
                 matching_subtitles.push(json!({
                     "row": row,
                     "id": caption.id,
@@ -748,7 +872,8 @@ fn handle_read_timeline_window(mcp: &McpProposalService<'_>, args: &Value) -> To
                     "source_start_us": src_start,
                     "source_end_us": src_end,
                     "digest": compute_caption_digest(caption).0,
-                    "style": project.subtitle_style,
+                    "edited": project.edited_caption_ids.contains(&caption.id),
+                    "style": resolved_style,
                 }));
             }
         }
@@ -771,13 +896,72 @@ fn handle_read_timeline_window(mcp: &McpProposalService<'_>, args: &Value) -> To
             .audio
             .iter()
             .map(|track| {
+                let track_clips: Vec<Value> = project
+                    .audio_clips
+                    .iter()
+                    .filter(|ac| {
+                        ac.track_id == track.name
+                            && ac.timeline_start_us < range_us[1]
+                            && ac.timeline_end_us() > range_us[0]
+                    })
+                    .take(MAX_PAGE_LIMIT)
+                    .map(|ac| {
+                        json!({
+                            "clip_id": ac.id,
+                            "source_start_us": ac.source_start_us,
+                            "source_end_us": ac.source_end_us,
+                            "timeline_start_us": ac.timeline_start_us,
+                            "timeline_end_us": ac.timeline_end_us(),
+                            "gain": media::round_n(ac.gain, 6),
+                            "gain_db": media::round_n(linear_gain_to_db(ac.gain), 2),
+                            "fade_in_us": ac.fade_in_us,
+                            "fade_out_us": ac.fade_out_us,
+                        })
+                    })
+                    .collect();
                 json!({
                     "track_id": track.name,
                     "offset_us": track.offset_us,
                     "gain": media::round_n(track.gain, 6),
                     "gain_db": media::round_n(linear_gain_to_db(track.gain), 2),
-                    "muted": track.gain == 0.0,
+                    "muted": project.is_audio_track_muted(&track.name) || track.gain == 0.0,
                     "digest": compute_track_digest(track).0,
+                    "clips": track_clips,
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let filter_graph: Vec<Value> = if include_set.contains("filter_graph") {
+        project
+            .processing_graph
+            .nodes
+            .iter()
+            .take(MAX_PAGE_LIMIT)
+            .map(|node| {
+                let outgoing: Vec<Value> = project
+                    .processing_graph
+                    .connections
+                    .iter()
+                    .filter(|c| c.from_node_id == node.id)
+                    .map(|c| {
+                        json!({
+                            "from_port": c.from_port,
+                            "to_node_id": c.to_node_id,
+                            "to_port": c.to_port,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "node_id": node.id,
+                    "kind": node.kind,
+                    "filter": node.filter,
+                    "target_track_id": node.target_track_id,
+                    "params": node.params,
+                    "ffmpeg_expr": node.to_ffmpeg_filter().ok(),
+                    "connections": outgoing,
                 })
             })
             .collect()
@@ -792,7 +976,7 @@ fn handle_read_timeline_window(mcp: &McpProposalService<'_>, args: &Value) -> To
         "clips": clips,
         "subtitles": subtitles,
         "audio_settings": audio_settings,
-        "filter_graph": [],
+        "filter_graph": filter_graph,
         "next_cursor": next_cursor,
     }))
 }
@@ -949,6 +1133,10 @@ fn handle_inspect_video_frame(
         .get("render_subtitles")
         .and_then(Value::as_bool)
         .unwrap_or(true);
+    let apply_canvas = args
+        .get("apply_canvas")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
     let show_guides = args
         .get("show_guides")
         .and_then(Value::as_bool)
@@ -972,6 +1160,7 @@ fn handle_inspect_video_frame(
         format,
         quality,
         render_subtitles,
+        apply_canvas,
         show_guides,
         contact_sheet,
     };
@@ -1753,6 +1942,7 @@ fn handle_verify_proposal(
                     format: ImageFormat::Jpeg,
                     quality: 75,
                     render_subtitles: true,
+                    apply_canvas: true,
                     show_guides: false,
                     contact_sheet: timestamps.len() > 1,
                 };
@@ -1911,6 +2101,10 @@ fn handle_compare_proposal_frames(
         .get("render_subtitles")
         .and_then(Value::as_bool)
         .unwrap_or(true);
+    let apply_canvas = args
+        .get("apply_canvas")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
 
     let proposal_id = ProposalId(proposal_id_str.to_owned());
     let staged = match mcp.preview_proposal(&proposal_id) {
@@ -1923,6 +2117,7 @@ fn handle_compare_proposal_frames(
         format,
         quality,
         render_subtitles,
+        apply_canvas,
     };
     match media::compare_proposal_frames(mcp.project(), &staged, mcp.duration_us(), &compare_params)
     {

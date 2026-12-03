@@ -2,8 +2,8 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use meditor_core::{
-    export::{caption_script, ffmpeg_on_path},
-    project::{Caption, ClipRange, Project, SECOND, Track},
+    export::{atempo_chain, caption_script_for_project, ffmpeg_on_path},
+    project::{CanvasAspect, Caption, ClipRange, GraphNodeKind, Project, SECOND, Track, VideoClip},
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,8 @@ pub struct VideoProbeInfo {
     pub fps: f64,
     pub duration_us: i64,
     pub is_vfr: bool,
+    #[serde(default)]
+    pub has_edit_list: bool,
     pub has_audio_stream: bool,
 }
 
@@ -309,6 +311,7 @@ pub fn probe_video_info(video_path: &Path) -> Result<VideoProbeInfo> {
     let has_audio_stream = streams
         .iter()
         .any(|stream| stream.get("codec_type").and_then(Value::as_str) == Some("audio"));
+    let has_edit_list = detect_mp4_edit_list(video_path);
 
     Ok(VideoProbeInfo {
         width,
@@ -316,8 +319,67 @@ pub fn probe_video_info(video_path: &Path) -> Result<VideoProbeInfo> {
         fps,
         duration_us,
         is_vfr,
+        has_edit_list,
         has_audio_stream,
     })
+}
+
+/// Scans ISO-BMFF / MP4 container boxes (`moov -> trak -> edts -> elst`) for an edit list atom.
+fn detect_mp4_edit_list(path: &Path) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    scan_mp4_boxes_for_elst(&bytes, 0)
+}
+
+fn scan_mp4_boxes_for_elst(data: &[u8], depth: usize) -> bool {
+    if depth > 6 {
+        return false;
+    }
+    let mut offset = 0usize;
+    while offset + 8 <= data.len() {
+        let raw_size = u32::from_be_bytes([
+            data[offset],
+            data[offset + 1],
+            data[offset + 2],
+            data[offset + 3],
+        ]) as usize;
+        let box_type = &data[offset + 4..offset + 8];
+        let (header_len, box_size) = if raw_size == 1 {
+            if offset + 16 > data.len() {
+                break;
+            }
+            let ext = u64::from_be_bytes([
+                data[offset + 8],
+                data[offset + 9],
+                data[offset + 10],
+                data[offset + 11],
+                data[offset + 12],
+                data[offset + 13],
+                data[offset + 14],
+                data[offset + 15],
+            ]) as usize;
+            (16, ext)
+        } else if raw_size == 0 {
+            (8, data.len() - offset)
+        } else {
+            (8, raw_size)
+        };
+        if box_size < header_len || offset.saturating_add(box_size) > data.len() {
+            break;
+        }
+        if box_type == b"elst" {
+            return true;
+        }
+        if matches!(box_type, b"moov" | b"trak" | b"edts") {
+            let payload = &data[offset + header_len..offset + box_size];
+            if scan_mp4_boxes_for_elst(payload, depth + 1) {
+                return true;
+            }
+        }
+        offset += box_size;
+    }
+    false
 }
 
 /// Returns `(timeline_start_us, timeline_end_us, source_start_us, source_end_us)` for a caption.
@@ -343,30 +405,56 @@ pub fn caption_times(
     }
 }
 
-pub fn resolve_point_us(
+pub fn resolve_point_detail(
     project: &Project,
     duration_us: i64,
     time_basis: TimeBasis,
     requested_us: i64,
-) -> Result<(i64, i64)> {
-    let range = project.playback_range(duration_us);
+) -> Result<(i64, i64, String, PathBuf)> {
+    let tl_dur = project.timeline_duration_us(duration_us);
     match time_basis {
         TimeBasis::Timeline => {
             ensure!(
-                requested_us >= 0 && requested_us < range.duration(),
-                "タイムライン時刻 {requested_us} us が範囲 [0, {}) 外です",
-                range.duration()
+                requested_us >= 0 && requested_us < tl_dur,
+                "タイムライン時刻 {requested_us} us が範囲 [0, {tl_dur}) 外です"
             );
-            Ok((requested_us, requested_us + range.source_start_us))
+            if let Some((clip_id, path, source_us)) =
+                project.resolve_timeline_point(duration_us, requested_us)
+            {
+                return Ok((requested_us, source_us, clip_id, path));
+            }
+            let range = project.playback_range(duration_us);
+            Ok((
+                requested_us,
+                requested_us + range.source_start_us,
+                "clip_01".to_owned(),
+                project.video.clone(),
+            ))
         }
         TimeBasis::Source => {
             ensure!(
                 requested_us >= 0 && requested_us < duration_us,
                 "素材時刻 {requested_us} us が範囲 [0, {duration_us}) 外です"
             );
-            Ok((requested_us - range.source_start_us, requested_us))
+            let range = project.playback_range(duration_us);
+            Ok((
+                requested_us - range.source_start_us,
+                requested_us,
+                "clip_01".to_owned(),
+                project.video.clone(),
+            ))
         }
     }
+}
+
+pub fn resolve_point_us(
+    project: &Project,
+    duration_us: i64,
+    time_basis: TimeBasis,
+    requested_us: i64,
+) -> Result<(i64, i64)> {
+    let (tl, src, _, _) = resolve_point_detail(project, duration_us, time_basis, requested_us)?;
+    Ok((tl, src))
 }
 
 pub fn resolve_range_us(
@@ -376,13 +464,13 @@ pub fn resolve_range_us(
     range_us: Option<[i64; 2]>,
 ) -> Result<([i64; 2], [i64; 2])> {
     let clip = project.playback_range(duration_us);
+    let tl_dur = project.timeline_duration_us(duration_us);
     match time_basis {
         TimeBasis::Timeline => {
-            let [start, end] = range_us.unwrap_or([0, clip.duration()]);
+            let [start, end] = range_us.unwrap_or([0, tl_dur]);
             ensure!(
-                start >= 0 && start < end && end <= clip.duration(),
-                "タイムライン区間 [{start}, {end}) が範囲 [0, {}) 外です",
-                clip.duration()
+                start >= 0 && start < end && end <= tl_dur,
+                "タイムライン区間 [{start}, {end}) が範囲 [0, {tl_dur}) 外です"
             );
             Ok((
                 [start, end],
@@ -450,6 +538,7 @@ pub struct FrameInspectParams<'a> {
     pub format: ImageFormat,
     pub quality: u8,
     pub render_subtitles: bool,
+    pub apply_canvas: bool,
     pub show_guides: bool,
     pub contact_sheet: bool,
 }
@@ -476,17 +565,19 @@ pub fn inspect_video_frames(
     let mut observations = Vec::with_capacity(params.timestamps_us.len());
 
     for (index, &requested_us) in params.timestamps_us.iter().enumerate() {
-        let (timeline_us, source_us) =
-            resolve_point_us(project, duration_us, params.time_basis, requested_us)?;
+        let (timeline_us, source_us, clip_id, video_path) =
+            resolve_point_detail(project, duration_us, params.time_basis, requested_us)?;
         let active_subtitles = active_subtitles_at(project, duration_us, timeline_us);
         let frame_png = workdir.path().join(format!("frame_{index}.png"));
         render_single_frame_png(
             workdir.path(),
             project,
+            &video_path,
             source_us,
             &active_subtitles,
             width,
             params.render_subtitles,
+            params.apply_canvas,
             params.show_guides,
             &frame_png,
         )?;
@@ -499,7 +590,7 @@ pub fn inspect_video_frames(
         observations.push(FrameObservation {
             requested_us,
             actual_pts_us: requested_us,
-            clip_id: "clip_01".to_owned(),
+            clip_id,
             source_pts_us: source_us,
             active_subtitles,
             visual_stats: VisualStats {
@@ -556,6 +647,7 @@ pub struct CompareFramesParams<'a> {
     pub format: ImageFormat,
     pub quality: u8,
     pub render_subtitles: bool,
+    pub apply_canvas: bool,
 }
 
 pub fn compare_proposal_frames(
@@ -576,10 +668,10 @@ pub fn compare_proposal_frames(
     let mut comparisons = Vec::with_capacity(params.timestamps_us.len());
 
     for (index, &requested_us) in params.timestamps_us.iter().enumerate() {
-        let (before_tl, before_src) =
-            resolve_point_us(committed, duration_us, TimeBasis::Timeline, requested_us)?;
-        let (after_tl, after_src) =
-            resolve_point_us(proposed, duration_us, TimeBasis::Timeline, requested_us)?;
+        let (before_tl, before_src, _, before_video) =
+            resolve_point_detail(committed, duration_us, TimeBasis::Timeline, requested_us)?;
+        let (after_tl, after_src, _, after_video) =
+            resolve_point_detail(proposed, duration_us, TimeBasis::Timeline, requested_us)?;
         let before_subs = active_subtitles_at(committed, duration_us, before_tl);
         let after_subs = active_subtitles_at(proposed, duration_us, after_tl);
         let before_png = workdir.path().join(format!("before_{index}.png"));
@@ -587,20 +679,24 @@ pub fn compare_proposal_frames(
         render_single_frame_png(
             workdir.path(),
             committed,
+            &before_video,
             before_src,
             &before_subs,
             width,
             params.render_subtitles,
+            params.apply_canvas,
             false,
             &before_png,
         )?;
         render_single_frame_png(
             workdir.path(),
             proposed,
+            &after_video,
             after_src,
             &after_subs,
             width,
             params.render_subtitles,
+            params.apply_canvas,
             false,
             &after_png,
         )?;
@@ -635,7 +731,7 @@ pub fn compare_proposal_frames(
             .arg(&after_png)
             .args([
                 "-filter_complex",
-                "[0:v][1:v]hstack=inputs=2",
+                "[1:v][0:v]scale2ref=w='trunc(oh*mdar/2)*2':h=ih[after_s][before_s];[before_s][after_s]hstack=inputs=2",
                 "-frames:v",
                 "1",
             ])
@@ -699,15 +795,20 @@ pub fn measure_audio_loudness(
     duration_us: i64,
     params: &LoudnessParams<'_>,
 ) -> Result<LoudnessMetrics> {
-    let ([req_start, _req_end], [src_start, src_end]) =
+    let ([req_start, req_end], [src_start, src_end]) =
         resolve_range_us(project, duration_us, params.time_basis, params.range_us)?;
-    let win_len_us = src_end - src_start;
+    let win_len_us = req_end - req_start;
     ensure!(win_len_us > 0, "計測区間は正の長さが必要です");
 
     let selected = select_scope_tracks(project, params.scope)?;
-
-    let (mut loudnorm_cmd, mixed_label) =
-        build_audio_render_command(project, &selected, src_start, win_len_us)?;
+    let (mut loudnorm_cmd, mixed_label) = build_audio_render_command(
+        project,
+        duration_us,
+        &selected,
+        params.time_basis,
+        [req_start, req_end],
+        [src_start, src_end],
+    )?;
     let loudnorm_graph =
         format!("{mixed_label}loudnorm=I=-14:TP=-1.0:LRA=11:print_format=json[out_ln]");
     let loudnorm_out = run_audio_filter_command(
@@ -719,8 +820,14 @@ pub fn measure_audio_loudness(
     let loudnorm_stderr = String::from_utf8_lossy(&loudnorm_out.stderr);
     let ln = parse_loudnorm_json(&loudnorm_stderr)?;
 
-    let (mut detail_cmd, mixed_label_2) =
-        build_audio_render_command(project, &selected, src_start, win_len_us)?;
+    let (mut detail_cmd, mixed_label_2) = build_audio_render_command(
+        project,
+        duration_us,
+        &selected,
+        params.time_basis,
+        [req_start, req_end],
+        [src_start, src_end],
+    )?;
     let detail_graph = format!(
         "{mixed_label_2}asplit=2[eb_in][pcm_out];[eb_in]ebur128=peak=true+sample,anullsink"
     );
@@ -850,12 +957,18 @@ pub fn analyze_waveform_and_speech(
 ) -> Result<WaveformAnalysis> {
     let ([req_start, req_end], [src_start, src_end]) =
         resolve_range_us(project, duration_us, params.time_basis, params.range_us)?;
-    let win_len_us = src_end - src_start;
+    let win_len_us = req_end - req_start;
     ensure!(win_len_us > 0, "解析区間は正の長さが必要です");
 
     let selected = select_scope_tracks(project, params.track_id)?;
-    let (mut cmd, mixed_label) =
-        build_audio_render_command(project, &selected, src_start, win_len_us)?;
+    let (mut cmd, mixed_label) = build_audio_render_command(
+        project,
+        duration_us,
+        &selected,
+        params.time_basis,
+        [req_start, req_end],
+        [src_start, src_end],
+    )?;
     let graph = format!("{mixed_label}aresample=16000,pan=mono|c0=0.5*c0+0.5*c1[mono]");
     let output = run_audio_filter_command(
         &mut cmd,
@@ -1033,13 +1146,20 @@ pub fn ffmpeg_graph_dryrun(
     duration_us: i64,
     range_us: Option<[i64; 2]>,
 ) -> Result<String> {
-    let (_req, [src_start, src_end]) =
+    project.validate()?;
+    let ([req_start, req_end], [src_start, src_end]) =
         resolve_range_us(project, duration_us, TimeBasis::Timeline, range_us)?;
-    let win_len_us = src_end - src_start;
+    let win_len_us = req_end - req_start;
     if !project.audio.is_empty() {
         let selected = select_scope_tracks(project, "mix")?;
-        let (mut cmd, mixed_label) =
-            build_audio_render_command(project, &selected, src_start, win_len_us)?;
+        let (mut cmd, mixed_label) = build_audio_render_command(
+            project,
+            duration_us,
+            &selected,
+            TimeBasis::Timeline,
+            [req_start, req_end],
+            [src_start, src_end],
+        )?;
         let graph = format!("{mixed_label}anull[dry]");
         run_audio_filter_command(
             &mut cmd,
@@ -1048,22 +1168,40 @@ pub fn ffmpeg_graph_dryrun(
             "FFmpeg 音声ドライランに失敗しました",
         )?;
     }
+
+    let mut vf_parts = Vec::new();
+    if project.canvas.aspect_ratio != CanvasAspect::Source {
+        vf_parts.push(project.canvas.video_filter());
+    }
+    for node in project
+        .processing_graph
+        .nodes
+        .iter()
+        .filter(|n| n.kind == GraphNodeKind::Video)
+    {
+        vf_parts.push(node.to_ffmpeg_filter()?);
+    }
+
     let mut video_cmd = Command::new(ffmpeg_on_path()?);
     video_cmd
         .args(["-hide_banner", "-loglevel", "error", "-nostdin"])
         .args([
             "-ss",
-            &seconds_str(src_start),
+            &seconds_str(src_start.min(duration_us.saturating_sub(1).max(0))),
             "-t",
             &seconds_str(win_len_us.min(2 * SECOND)),
             "-i",
         ])
-        .arg(&project.video)
-        .args(["-an", "-f", "null", "-"]);
+        .arg(&project.video);
+    if !vf_parts.is_empty() {
+        video_cmd.args(["-vf", &vf_parts.join(",")]);
+    }
+    video_cmd.args(["-an", "-f", "null", "-"]);
     run_ffmpeg_checked(video_cmd, "FFmpeg 映像ドライランに失敗しました")?;
     Ok(format!(
-        "FFmpeg ドライラン正常終了 ({:.2}s)",
-        win_len_us as f64 / SECOND as f64
+        "FFmpeg ドライラン正常終了 ({:.2}s, ノード {} 件)",
+        win_len_us as f64 / SECOND as f64,
+        project.processing_graph.nodes.len()
     ))
 }
 
@@ -1087,19 +1225,95 @@ fn select_scope_tracks<'a>(project: &'a Project, scope: &str) -> Result<Selected
     Ok(SelectedAudio::Tracks(vec![track]))
 }
 
+/// Computes the timeline-ordered audio slices overlapping `[req_start, req_end)` from `video_clips`.
+struct AudioSlice {
+    source_start_us: i64,
+    source_dur_us: i64,
+    timeline_dur_us: i64,
+    speed: f64,
+    silence: bool,
+}
+
+fn build_timeline_audio_slices(
+    clips: &[VideoClip],
+    req_start: i64,
+    req_end: i64,
+) -> Vec<AudioSlice> {
+    let mut slices = Vec::new();
+    let mut cursor = req_start;
+    for clip in clips {
+        let c_start = clip.timeline_start_us;
+        let c_end = clip.timeline_end_us();
+        if c_end <= cursor || c_start >= req_end {
+            continue;
+        }
+        if c_start > cursor {
+            let gap = c_start - cursor;
+            slices.push(AudioSlice {
+                source_start_us: 0,
+                source_dur_us: gap,
+                timeline_dur_us: gap,
+                speed: 1.0,
+                silence: true,
+            });
+            cursor = c_start;
+        }
+        let seg_start = cursor.max(c_start);
+        let seg_end = req_end.min(c_end);
+        if seg_end > seg_start {
+            let src_start = clip
+                .timeline_to_source_us(seg_start)
+                .unwrap_or(clip.source_start_us);
+            let src_end = clip
+                .timeline_to_source_us(seg_end)
+                .unwrap_or(clip.source_end_us);
+            let src_dur = (src_end - src_start).max(1);
+            slices.push(AudioSlice {
+                source_start_us: src_start,
+                source_dur_us: src_dur,
+                timeline_dur_us: seg_end - seg_start,
+                speed: clip.speed,
+                silence: false,
+            });
+            cursor = seg_end;
+        }
+    }
+    if cursor < req_end {
+        let gap = req_end - cursor;
+        slices.push(AudioSlice {
+            source_start_us: 0,
+            source_dur_us: gap,
+            timeline_dur_us: gap,
+            speed: 1.0,
+            silence: true,
+        });
+    }
+    slices
+}
+
 /// Returns `(cmd, filter_prefix)` where `filter_prefix` ends with `[mixed]` (float32 48 kHz stereo)
 /// so callers can append downstream filters.
 fn build_audio_render_command(
     project: &Project,
+    duration_us: i64,
     selected: &SelectedAudio<'_>,
-    src_start_us: i64,
-    win_len_us: i64,
+    time_basis: TimeBasis,
+    req_range: [i64; 2],
+    src_range: [i64; 2],
 ) -> Result<(Command, String)> {
     let mut cmd = Command::new(ffmpeg_on_path()?);
     cmd.args(["-hide_banner", "-nostdin"]);
+    let win_len_us = req_range[1] - req_range[0];
     let win_len_s = seconds_str(win_len_us);
     let mut filter_parts = Vec::new();
     let mut input_idx: usize = 0;
+
+    let use_multi_clip = time_basis == TimeBasis::Timeline && !project.video_clips.is_empty();
+    let video_clips = if use_multi_clip {
+        project.effective_video_clips(duration_us)
+    } else {
+        Vec::new()
+    };
 
     match selected {
         SelectedAudio::VideoAudio => {
@@ -1108,11 +1322,11 @@ fn build_audio_render_command(
                 "元動画が見つかりません ({})",
                 project.video.display()
             );
-            cmd.args(["-ss", &seconds_str(src_start_us), "-t", &win_len_s, "-i"])
+            cmd.args(["-ss", &seconds_str(src_range[0]), "-t", &win_len_s, "-i"])
                 .arg(&project.video);
             filter_parts.push(format!(
                 "[0:a]aformat=sample_fmts=flt:sample_rates=48000:channel_layouts=stereo,\
-                 apad=whole_dur={win_len_s},atrim=0:{win_len_s},asetpts=PTS-STARTPTS[mixed]"
+                 apad=whole_dur={win_len_s},atrim=0:{win_len_s},asetpts=PTS-STARTPTS[mixed_raw]"
             ));
         }
         SelectedAudio::Tracks(tracks) => {
@@ -1123,50 +1337,146 @@ fn build_audio_render_command(
                     "音声ファイルが見つかりません ({})",
                     track.path.display()
                 );
-                let label = format!("t{idx}");
-                let file_start_us = (src_start_us - track.offset_us).max(0);
-                let pad_lead_us = (track.offset_us - src_start_us).max(0);
-                let read_len_us = (win_len_us - pad_lead_us).max(0);
-                if read_len_us == 0 || track.gain == 0.0 {
+                let raw_label = format!("t{idx}_raw");
+                let out_label = format!("t{idx}");
+                let muted = project.is_audio_track_muted(&track.name);
+
+                if muted || track.gain == 0.0 {
                     filter_parts.push(format!(
-                        "aevalsrc=0:c=stereo:s=48000:d={win_len_s}[{label}]"
+                        "aevalsrc=0:c=stereo:s=48000:d={win_len_s}[{raw_label}]"
                     ));
-                } else {
-                    cmd.args([
-                        "-ss",
-                        &seconds_str(file_start_us),
-                        "-t",
-                        &seconds_str(read_len_us),
-                        "-i",
-                    ])
-                    .arg(&track.path);
-                    let mut chain = format!(
-                        "[{input_idx}:a]aformat=sample_fmts=flt:sample_rates=48000:channel_layouts=stereo,\
-                         volume={:.9}:precision=float",
-                        track.gain
-                    );
-                    if pad_lead_us > 0 {
-                        let delay_ms = (pad_lead_us + 500) / 1000;
-                        chain.push_str(&format!(",adelay={delay_ms}:all=1"));
+                } else if use_multi_clip {
+                    let slices =
+                        build_timeline_audio_slices(&video_clips, req_range[0], req_range[1]);
+                    let mut seg_labels = Vec::with_capacity(slices.len());
+                    for (si, slice) in slices.iter().enumerate() {
+                        let seg_label = format!("t{idx}_s{si}");
+                        let seg_dur_s = seconds_str(slice.timeline_dur_us);
+                        let file_start_us = (slice.source_start_us - track.offset_us).max(0);
+                        let pad_lead_us = (track.offset_us - slice.source_start_us).max(0);
+                        let read_len_us = (slice.source_dur_us - pad_lead_us).max(0);
+                        if slice.silence || read_len_us == 0 {
+                            filter_parts.push(format!(
+                                "aevalsrc=0:c=stereo:s=48000:d={seg_dur_s}[{seg_label}]"
+                            ));
+                        } else {
+                            cmd.args([
+                                "-ss",
+                                &seconds_str(file_start_us),
+                                "-t",
+                                &seconds_str(read_len_us),
+                                "-i",
+                            ])
+                            .arg(&track.path);
+                            let mut chain = format!(
+                                "[{input_idx}:a]aformat=sample_fmts=flt:sample_rates=48000:channel_layouts=stereo,\
+                                 volume={:.9}:precision=float",
+                                track.gain
+                            );
+                            if pad_lead_us > 0 {
+                                let delay_ms = (pad_lead_us + 500) / 1000;
+                                chain.push_str(&format!(",adelay={delay_ms}:all=1"));
+                            }
+                            if (slice.speed - 1.0).abs() >= 1e-9 {
+                                chain.push_str(&format!(",{}", atempo_chain(slice.speed)));
+                            }
+                            chain.push_str(&format!(
+                                ",apad=whole_dur={seg_dur_s},atrim=0:{seg_dur_s},asetpts=PTS-STARTPTS[{seg_label}]"
+                            ));
+                            filter_parts.push(chain);
+                            input_idx += 1;
+                        }
+                        seg_labels.push(format!("[{seg_label}]"));
                     }
-                    chain.push_str(&format!(
-                        ",apad=whole_dur={win_len_s},atrim=0:{win_len_s},asetpts=PTS-STARTPTS[{label}]"
-                    ));
-                    filter_parts.push(chain);
-                    input_idx += 1;
+                    if seg_labels.len() == 1 {
+                        filter_parts.push(format!("{}anull[{raw_label}]", seg_labels[0]));
+                    } else {
+                        filter_parts.push(format!(
+                            "{}concat=n={}:v=0:a=1[{raw_label}]",
+                            seg_labels.concat(),
+                            seg_labels.len()
+                        ));
+                    }
+                } else {
+                    let src_start_us = src_range[0];
+                    let file_start_us = (src_start_us - track.offset_us).max(0);
+                    let pad_lead_us = (track.offset_us - src_start_us).max(0);
+                    let read_len_us = (win_len_us - pad_lead_us).max(0);
+                    if read_len_us == 0 {
+                        filter_parts.push(format!(
+                            "aevalsrc=0:c=stereo:s=48000:d={win_len_s}[{raw_label}]"
+                        ));
+                    } else {
+                        cmd.args([
+                            "-ss",
+                            &seconds_str(file_start_us),
+                            "-t",
+                            &seconds_str(read_len_us),
+                            "-i",
+                        ])
+                        .arg(&track.path);
+                        let mut chain = format!(
+                            "[{input_idx}:a]aformat=sample_fmts=flt:sample_rates=48000:channel_layouts=stereo,\
+                             volume={:.9}:precision=float",
+                            track.gain
+                        );
+                        if pad_lead_us > 0 {
+                            let delay_ms = (pad_lead_us + 500) / 1000;
+                            chain.push_str(&format!(",adelay={delay_ms}:all=1"));
+                        }
+                        chain.push_str(&format!(
+                            ",apad=whole_dur={win_len_s},atrim=0:{win_len_s},asetpts=PTS-STARTPTS[{raw_label}]"
+                        ));
+                        filter_parts.push(chain);
+                        input_idx += 1;
+                    }
                 }
-                labels.push(format!("[{label}]"));
+
+                let track_nodes = project
+                    .processing_graph
+                    .ordered_nodes_for(GraphNodeKind::Audio, Some(&track.name));
+                if track_nodes.is_empty() {
+                    filter_parts.push(format!("[{raw_label}]anull[{out_label}]"));
+                } else {
+                    let exprs = track_nodes
+                        .iter()
+                        .map(|n| n.to_ffmpeg_filter())
+                        .collect::<Result<Vec<_>>>()?
+                        .join(",");
+                    filter_parts.push(format!("[{raw_label}]{exprs}[{out_label}]"));
+                }
+                labels.push(format!("[{out_label}]"));
             }
+
             if labels.len() == 1 {
-                filter_parts.push(format!("{}anull[mixed]", labels[0]));
+                filter_parts.push(format!("{}anull[mixed_raw]", labels[0]));
             } else {
                 filter_parts.push(format!(
-                    "{}amix=inputs={}:duration=first:dropout_transition=0:normalize=0[mixed]",
+                    "{}amix=inputs={}:duration=first:dropout_transition=0:normalize=0[mixed_raw]",
                     labels.concat(),
                     labels.len()
                 ));
             }
         }
+    }
+
+    let mut mix_nodes = project
+        .processing_graph
+        .ordered_nodes_for(GraphNodeKind::Audio, Some("mix"));
+    mix_nodes.extend(
+        project
+            .processing_graph
+            .ordered_nodes_for(GraphNodeKind::Audio, None),
+    );
+    if mix_nodes.is_empty() {
+        filter_parts.push("[mixed_raw]anull[mixed]".to_owned());
+    } else {
+        let exprs = mix_nodes
+            .iter()
+            .map(|n| n.to_ffmpeg_filter())
+            .collect::<Result<Vec<_>>>()?
+            .join(",");
+        filter_parts.push(format!("[mixed_raw]{exprs}[mixed]"));
     }
 
     let prefix = format!("{};[mixed]", filter_parts.join(";"));
@@ -1194,14 +1504,33 @@ fn run_audio_filter_command(
 fn render_single_frame_png(
     workdir: &Path,
     project: &Project,
+    video_path: &Path,
     source_us: i64,
     active_subtitles: &[ActiveSubtitleObservation],
     width: u32,
     render_subtitles: bool,
+    apply_canvas: bool,
     show_guides: bool,
     output_png: &Path,
 ) -> Result<()> {
-    let mut vf = format!("scale={width}:-2");
+    let mut filters = Vec::new();
+    if apply_canvas && project.canvas.aspect_ratio != CanvasAspect::Source {
+        filters.push(project.canvas.video_filter());
+    }
+    for node in project
+        .processing_graph
+        .nodes
+        .iter()
+        .filter(|n| n.kind == GraphNodeKind::Video)
+    {
+        filters.push(node.to_ffmpeg_filter()?);
+    }
+    if apply_canvas && project.canvas.aspect_ratio == CanvasAspect::Portrait9x16 {
+        let target_w = (width / 2).max(64) * 2;
+        filters.push(format!("scale={target_w}:-2"));
+    } else {
+        filters.push(format!("scale={width}:-2"));
+    }
     if render_subtitles && !active_subtitles.is_empty() {
         let captions: Vec<Caption> = active_subtitles
             .iter()
@@ -1220,18 +1549,20 @@ fn render_single_frame_png(
                 .and_then(|s| s.to_str())
                 .unwrap_or("cap")
         );
-        let ass_content = caption_script(&captions, 5 * SECOND, &project.subtitle_style)?;
+        let ass_content = caption_script_for_project(project, &captions, 5 * SECOND)?;
         fs::write(workdir.join(&ass_name), ass_content)?;
-        vf.push_str(&format!(",ass=filename={ass_name}"));
+        filters.push(format!("ass=filename={ass_name}"));
     }
     if show_guides {
-        vf.push_str(",drawbox=x=iw*0.05:y=ih*0.05:w=iw*0.9:h=ih*0.9:color=yellow@0.6:t=2");
+        filters
+            .push("drawbox=x=iw*0.05:y=ih*0.05:w=iw*0.9:h=ih*0.9:color=yellow@0.6:t=2".to_owned());
     }
+    let vf = filters.join(",");
     let mut cmd = Command::new(ffmpeg_on_path()?);
     cmd.current_dir(workdir)
         .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"])
         .args(["-ss", &seconds_str(source_us), "-i"])
-        .arg(&project.video)
+        .arg(video_path)
         .args(["-frames:v", "1", "-vf", &vf])
         .arg(output_png);
     run_ffmpeg_checked(cmd, "フレーム抽出に失敗しました")
