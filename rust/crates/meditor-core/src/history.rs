@@ -713,6 +713,7 @@ impl EditHistory {
         self.entries.iter().find(|entry| entry.id == id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn record_entry(
         &mut self,
         revision: u64,
@@ -1291,7 +1292,7 @@ mod tests {
             speaker: "話者A".into(),
             text: "修正テキスト".into(),
         };
-        let (targets2, span2, struct2) = summarize_edit_batch(&project, &[e2.clone()]);
+        let (targets2, span2, struct2) = summarize_edit_batch(&project, std::slice::from_ref(&e2));
         let (_, inv2) = history
             .apply_with_inverse(&mut project, 10 * SECOND, e2)?
             .unwrap();
@@ -1334,7 +1335,7 @@ mod tests {
                 transform: ClipTransform::default(),
             }),
         };
-        let (targets3, span3, struct3) = summarize_edit_batch(&project, &[e3.clone()]);
+        let (targets3, span3, struct3) = summarize_edit_batch(&project, std::slice::from_ref(&e3));
         let (_, inv3) = history
             .apply_with_inverse(&mut project, 10 * SECOND, e3)?
             .unwrap();
@@ -1362,7 +1363,7 @@ mod tests {
                 text: "クリップ上の字幕".into(),
             }),
         };
-        let (targets4, span4, struct4) = summarize_edit_batch(&project, &[e4.clone()]);
+        let (targets4, span4, struct4) = summarize_edit_batch(&project, std::slice::from_ref(&e4));
         let (_, inv4) = history
             .apply_with_inverse(&mut project, 10 * SECOND, e4)?
             .unwrap();
