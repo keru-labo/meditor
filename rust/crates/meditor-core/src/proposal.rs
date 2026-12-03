@@ -12,6 +12,48 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt};
 
+/// Project-level disclosure controls enforced by the MCP layer (DESIGN.md R6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataDisclosurePolicy {
+    pub allow_video_frames: bool,
+    pub allow_audio_metrics: bool,
+    pub allow_transcription: bool,
+}
+
+impl Default for DataDisclosurePolicy {
+    fn default() -> Self {
+        Self {
+            allow_video_frames: true,
+            allow_audio_metrics: true,
+            allow_transcription: true,
+        }
+    }
+}
+
+/// Accepts `-96.0..=12.0` dB so the resulting linear factor stays within `Project::validate`'s
+/// `0.0..=4.0` range.
+pub fn db_to_linear_gain(gain_db: f64) -> Result<f64, String> {
+    if !gain_db.is_finite() || !(-96.0..=12.0).contains(&gain_db) {
+        return Err(format!(
+            "gain_db ({gain_db}) は -96.0〜12.0 dB の範囲で指定してください"
+        ));
+    }
+    let linear = 10_f64.powf(gain_db / 20.0);
+    if !linear.is_finite() || !(0.0..=4.0).contains(&linear) {
+        return Err(format!("gain_db ({gain_db}) を線形ゲインへ変換できません"));
+    }
+    Ok(linear)
+}
+
+/// Clamps non-finite and near-zero gains to `-96.0` dB so the result is finite and JSON-safe.
+pub fn linear_gain_to_db(gain: f64) -> f64 {
+    if !gain.is_finite() || gain <= 1e-5 {
+        -96.0
+    } else {
+        (20.0 * gain.log10()).clamp(-96.0, 12.05)
+    }
+}
+
 /// Monotonically increasing committed editing revision number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -543,6 +585,32 @@ impl<'a> McpProposalService<'a> {
 
     pub fn current_revision(&self) -> &Revision {
         self.session.revision()
+    }
+
+    pub fn project(&self) -> &Project {
+        self.session.project()
+    }
+
+    pub fn duration_us(&self) -> i64 {
+        self.session.duration_us()
+    }
+
+    pub fn proposals(&self) -> &[Proposal] {
+        self.session.proposals()
+    }
+
+    pub fn proposal(&self, id: &ProposalId) -> Option<&Proposal> {
+        self.session.proposal(id)
+    }
+
+    pub fn resolve_project(
+        &self,
+        proposal_id: Option<&ProposalId>,
+    ) -> Result<Project, ProposalError> {
+        match proposal_id {
+            None => Ok(self.session.project().clone()),
+            Some(id) => self.preview_proposal(id),
+        }
     }
 
     pub fn expected_digests_for(

@@ -1,7 +1,7 @@
 //! Reversible caption, subtitle style and clip edits.
 
 use crate::{
-    project::{ClipRange, Project},
+    project::{ClipRange, MAX_DURATION, Project},
     subtitle_style::SubtitleStyle,
 };
 use anyhow::{Context, Result, ensure};
@@ -28,6 +28,12 @@ pub enum Edit {
         speaker: String,
         text: String,
     },
+    CaptionTiming {
+        row: usize,
+        id: String,
+        start_us: i64,
+        end_us: i64,
+    },
     Clip(Option<ClipRange>),
     ClipWithCaptionBasis {
         #[serde(deserialize_with = "Option::deserialize")]
@@ -35,6 +41,11 @@ pub enum Edit {
         captions_use_source_time: bool,
     },
     SubtitleStyle(SubtitleStyle),
+    AudioTrackGain {
+        track_index: usize,
+        track_name: String,
+        gain: f64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +53,7 @@ pub enum EditTarget {
     Caption(usize),
     Clip,
     SubtitleStyle,
+    AudioTrack(usize),
 }
 
 impl Edit {
@@ -69,6 +81,28 @@ impl Edit {
                 }
                 mem::swap(&mut caption.speaker, speaker);
                 mem::swap(&mut caption.text, text);
+                Ok(Some(EditTarget::Caption(*row)))
+            }
+            Self::CaptionTiming {
+                row,
+                id,
+                start_us,
+                end_us,
+            } => {
+                ensure!(
+                    *start_us >= 0 && *start_us < *end_us && *end_us <= MAX_DURATION,
+                    "有効な字幕の開始・終了時刻を指定してください"
+                );
+                let caption = project
+                    .captions
+                    .get_mut(*row)
+                    .filter(|caption| caption.id == *id)
+                    .context("対象の字幕が見つかりません")?;
+                if caption.start_us == *start_us && caption.end_us == *end_us {
+                    return Ok(None);
+                }
+                mem::swap(&mut caption.start_us, start_us);
+                mem::swap(&mut caption.end_us, end_us);
                 Ok(Some(EditTarget::Caption(*row)))
             }
             Self::Clip(range) => {
@@ -105,6 +139,26 @@ impl Edit {
                 }
                 mem::swap(&mut project.subtitle_style, style);
                 Ok(Some(EditTarget::SubtitleStyle))
+            }
+            Self::AudioTrackGain {
+                track_index,
+                track_name,
+                gain,
+            } => {
+                ensure!(
+                    gain.is_finite() && (0.0..=4.0).contains(gain),
+                    "音声トラックのゲインは 0.0〜4.0 の範囲で指定してください"
+                );
+                let track = project
+                    .audio
+                    .get_mut(*track_index)
+                    .filter(|track| track.name == *track_name)
+                    .context("対象の音声トラックが見つかりません")?;
+                if track.gain.to_bits() == gain.to_bits() {
+                    return Ok(None);
+                }
+                mem::swap(&mut track.gain, gain);
+                Ok(Some(EditTarget::AudioTrack(*track_index)))
             }
         }
     }
@@ -242,6 +296,8 @@ fn validate_sequence(edits: &[Edit], project: &Project, duration: i64) -> Result
     let mut captions_use_source_time = project.captions_use_source_time;
     let mut subtitle_style = &project.subtitle_style;
     let mut captions = HashMap::new();
+    let mut caption_timings = HashMap::new();
+    let mut track_gains = HashMap::new();
     for edit in edits.iter().rev() {
         match edit {
             Edit::Caption {
@@ -260,6 +316,28 @@ fn validate_sequence(edits: &[Edit], project: &Project, duration: i64) -> Result
                     .or_insert((&source.speaker, &source.text));
                 let next = (speaker, text);
                 ensure!(*current != next, "作業履歴の変更前後が同じです");
+                *current = next;
+            }
+            Edit::CaptionTiming {
+                row,
+                id,
+                start_us,
+                end_us,
+            } => {
+                ensure!(
+                    *start_us >= 0 && *start_us < *end_us && *end_us <= MAX_DURATION,
+                    "作業履歴の字幕時刻が無効です"
+                );
+                let source = project
+                    .captions
+                    .get(*row)
+                    .filter(|caption| caption.id == *id)
+                    .context("作業履歴の対象字幕が見つかりません")?;
+                let current = caption_timings
+                    .entry(*row)
+                    .or_insert((source.start_us, source.end_us));
+                let next = (*start_us, *end_us);
+                ensure!(*current != next, "作業履歴の字幕時刻が変更前と同じです");
                 *current = next;
             }
             Edit::Clip(range) => {
@@ -289,7 +367,127 @@ fn validate_sequence(edits: &[Edit], project: &Project, duration: i64) -> Result
                 );
                 subtitle_style = style;
             }
+            Edit::AudioTrackGain {
+                track_index,
+                track_name,
+                gain,
+            } => {
+                ensure!(
+                    gain.is_finite() && (0.0..=4.0).contains(gain),
+                    "作業履歴の音声トラックゲインが無効です"
+                );
+                let source = project
+                    .audio
+                    .get(*track_index)
+                    .filter(|track| track.name == *track_name)
+                    .context("作業履歴の対象音声トラックが見つかりません")?;
+                let current = track_gains.entry(*track_index).or_insert(source.gain);
+                ensure!(
+                    current.to_bits() != gain.to_bits(),
+                    "作業履歴の音声トラックゲインが変更前と同じです"
+                );
+                *current = *gain;
+            }
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::{Caption, SECOND, Track};
+
+    #[test]
+    fn caption_timing_and_track_gain_round_trip_through_history_archive() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let project_path = dir.path().join("project.json");
+        let mut project = Project::new(
+            "clip.mp4".into(),
+            vec![Track {
+                path: "voice.wav".into(),
+                name: "voice".into(),
+                offset_us: 0,
+                gain: 1.0,
+            }],
+        )?;
+        project.captions.push(Caption {
+            id: "sub_1".into(),
+            start_us: 1_000_000,
+            end_us: 2_000_000,
+            speaker: "話者A".into(),
+            text: "テスト".into(),
+        });
+
+        let mut history = EditHistory::default();
+        assert!(
+            history
+                .apply(
+                    &mut project,
+                    10 * SECOND,
+                    Edit::AudioTrackGain {
+                        track_index: 0,
+                        track_name: "voice".into(),
+                        gain: 5.0,
+                    },
+                )
+                .is_err()
+        );
+        assert!(
+            history
+                .apply(
+                    &mut project,
+                    10 * SECOND,
+                    Edit::CaptionTiming {
+                        row: 0,
+                        id: "sub_1".into(),
+                        start_us: 2_500_000,
+                        end_us: 2_000_000,
+                    },
+                )
+                .is_err()
+        );
+
+        assert_eq!(
+            history.apply(
+                &mut project,
+                10 * SECOND,
+                Edit::CaptionTiming {
+                    row: 0,
+                    id: "sub_1".into(),
+                    start_us: 1_250_000,
+                    end_us: 2_250_000,
+                },
+            )?,
+            Some(EditTarget::Caption(0))
+        );
+        assert_eq!(
+            history.apply(
+                &mut project,
+                10 * SECOND,
+                Edit::AudioTrackGain {
+                    track_index: 0,
+                    track_name: "voice".into(),
+                    gain: 0.5,
+                },
+            )?,
+            Some(EditTarget::AudioTrack(0))
+        );
+
+        project.save_with_history(&project_path, &history)?;
+        let mut reloaded = Project::load(&project_path)?;
+        let mut restored = reloaded.take_edit_history(10 * SECOND)?;
+        assert_eq!(
+            restored.undo(&mut reloaded, 10 * SECOND)?,
+            Some(EditTarget::AudioTrack(0))
+        );
+        assert_eq!(reloaded.audio[0].gain, 1.0);
+        assert_eq!(
+            restored.undo(&mut reloaded, 10 * SECOND)?,
+            Some(EditTarget::Caption(0))
+        );
+        assert_eq!(reloaded.captions[0].start_us, 1_000_000);
+        assert_eq!(reloaded.captions[0].end_us, 2_000_000);
+        Ok(())
+    }
 }
