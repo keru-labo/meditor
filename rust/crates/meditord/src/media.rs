@@ -940,6 +940,42 @@ pub fn measure_audio_loudness(
     })
 }
 
+pub const PLAYBACK_SAMPLE_RATE: u32 = 48_000;
+pub const PLAYBACK_CHANNELS: u16 = 2;
+
+/// Renders the timeline mix over `range_us` as interleaved little-endian 16-bit PCM
+/// (`PLAYBACK_SAMPLE_RATE` Hz, `PLAYBACK_CHANNELS` channels) with the same graph the loudness
+/// measurement uses, so what is played is what is measured.
+pub fn render_playback_pcm(
+    project: &Project,
+    duration_us: i64,
+    range_us: [i64; 2],
+) -> Result<Vec<u8>> {
+    let ([req_start, req_end], [src_start, src_end]) =
+        resolve_range_us(project, duration_us, TimeBasis::Timeline, Some(range_us))?;
+    let selected = select_scope_tracks(project, "mix")?;
+    let (mut cmd, mixed_label) = build_audio_render_command(
+        project,
+        duration_us,
+        &selected,
+        TimeBasis::Timeline,
+        [req_start, req_end],
+        [src_start, src_end],
+    )?;
+    let graph = format!(
+        "{mixed_label}aformat=sample_fmts=s16:sample_rates=48000:channel_layouts=stereo[pcm]"
+    );
+    let output = run_audio_filter_command(
+        &mut cmd,
+        &graph,
+        &[
+            "-map", "[pcm]", "-f", "s16le", "-ar", "48000", "-ac", "2", "pipe:1",
+        ],
+        "再生用 PCM の生成に失敗しました",
+    )?;
+    Ok(output.stdout)
+}
+
 pub struct WaveformParams<'a> {
     pub time_basis: TimeBasis,
     pub range_us: Option<[i64; 2]>,
@@ -1558,14 +1594,41 @@ fn render_single_frame_png(
             .push("drawbox=x=iw*0.05:y=ih*0.05:w=iw*0.9:h=ih*0.9:color=yellow@0.6:t=2".to_owned());
     }
     let vf = filters.join(",");
-    let mut cmd = Command::new(ffmpeg_on_path()?);
-    cmd.current_dir(workdir)
-        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"])
-        .args(["-ss", &seconds_str(source_us), "-i"])
-        .arg(video_path)
-        .args(["-frames:v", "1", "-vf", &vf])
-        .arg(output_png);
-    run_ffmpeg_checked(cmd, "フレーム抽出に失敗しました")
+    let extract = |hwaccel: &[&str]| -> Result<()> {
+        let mut cmd = Command::new(ffmpeg_on_path()?);
+        cmd.current_dir(workdir)
+            .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"])
+            .args(hwaccel)
+            .args(["-ss", &seconds_str(source_us), "-i"])
+            .arg(video_path)
+            .args(["-frames:v", "1", "-vf", &vf])
+            .arg(output_png);
+        run_ffmpeg_checked(cmd, "フレーム抽出に失敗しました")
+    };
+    with_hwaccel_fallback(extract)
+}
+
+/// FFmpeg input options that request GPU decoding. Only Windows has a hardware path (D3D11VA);
+/// every other platform returns no options, so its command line is unchanged.
+pub fn hwaccel_input_args() -> &'static [&'static str] {
+    #[cfg(windows)]
+    {
+        &["-hwaccel", "d3d11va"]
+    }
+    #[cfg(not(windows))]
+    {
+        &[]
+    }
+}
+
+/// Runs `attempt` with the platform hardware decoder first and falls back to software decoding
+/// when the hardware attempt fails (no GPU, unsupported codec, or driver error).
+fn with_hwaccel_fallback(attempt: impl Fn(&[&str]) -> Result<()>) -> Result<()> {
+    let hwaccel = hwaccel_input_args();
+    if hwaccel.is_empty() {
+        return attempt(&[]);
+    }
+    attempt(hwaccel).or_else(|_| attempt(&[]))
 }
 
 fn encode_image_from_png(

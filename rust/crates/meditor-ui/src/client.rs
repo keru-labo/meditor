@@ -1,8 +1,10 @@
 //! Typed JSON-RPC client and daemon auto-spawn helper for `meditor-ui`.
 
+use crate::audio_out::PcmChunk;
 #[cfg(unix)]
 use anyhow::Context;
 use anyhow::{Result, anyhow, bail};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use meditor_core::{
     history::Edit,
     proposal::{
@@ -293,6 +295,13 @@ pub struct FrameFetchDto {
     pub image_base64: String,
     pub mime_type: String,
     pub meta: FrameMetaDto,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct AudioWindowDto {
+    sample_rate: u32,
+    channels: u16,
+    pcm_s16le_base64: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -782,6 +791,25 @@ impl<T: DaemonTransport> DaemonClient<T> {
             }),
         )?;
         Ok(serde_json::from_value(val)?)
+    }
+
+    pub fn render_audio_window(&self, start_us: i64, end_us: i64) -> Result<PcmChunk> {
+        let val = self.call_rpc(
+            "ui.render_audio_window",
+            json!({ "start_us": start_us, "end_us": end_us }),
+        )?;
+        let dto: AudioWindowDto = serde_json::from_value(val)?;
+        let bytes = BASE64.decode(&dto.pcm_s16le_base64)?;
+        Ok(PcmChunk {
+            sample_rate: dto.sample_rate,
+            channels: dto.channels,
+            samples: bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| i16::from_le_bytes(*pair))
+                .collect(),
+        })
     }
 
     pub fn shutdown(&self) -> Result<()> {

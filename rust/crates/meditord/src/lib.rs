@@ -24,6 +24,7 @@ use crate::{
 #[cfg(unix)]
 use anyhow::Context;
 use anyhow::{Result, bail, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use meditor_core::{
     history::Edit,
     human_review::HumanReviewController,
@@ -372,6 +373,46 @@ fn dispatch_rpc(
             ))
         }
         // Human-only review RPCs for the Phase 2 check UI; never exposed on MCP.
+        "ui.render_audio_window" => {
+            let (Some(start_us), Some(end_us)) = (
+                params.get("start_us").and_then(Value::as_i64),
+                params.get("end_us").and_then(Value::as_i64),
+            ) else {
+                return Some(RpcResponse::err(
+                    id,
+                    INVALID_PARAMS,
+                    "start_us と end_us が必須です",
+                    None,
+                ));
+            };
+            let (project, duration_us) = {
+                let guard = shared.lock().expect("daemon state lock");
+                (guard.session.project().clone(), guard.session.duration_us())
+            };
+            let timeline_us = project.timeline_duration_us(duration_us);
+            let end_us = end_us.min(timeline_us);
+            if start_us < 0 || start_us >= end_us {
+                return Some(RpcResponse::err(
+                    id,
+                    INVALID_PARAMS,
+                    "再生区間が空かタイムライン範囲外です",
+                    None,
+                ));
+            }
+            match media::render_playback_pcm(&project, duration_us, [start_us, end_us]) {
+                Ok(pcm) => Some(RpcResponse::ok(
+                    id,
+                    json!({
+                        "start_us": start_us,
+                        "end_us": end_us,
+                        "sample_rate": media::PLAYBACK_SAMPLE_RATE,
+                        "channels": media::PLAYBACK_CHANNELS,
+                        "pcm_s16le_base64": BASE64.encode(pcm),
+                    }),
+                )),
+                Err(err) => Some(RpcResponse::err(id, INTERNAL_ERROR, err.to_string(), None)),
+            }
+        }
         "human.list_proposals" => {
             let only_open = params
                 .get("only_open")
@@ -1059,6 +1100,61 @@ mod tests {
         assert_eq!(meta["layout"], "contact_sheet");
         assert_eq!(meta["frames"].as_array().unwrap().len(), 2);
         assert_eq!(meta["frames"][0]["active_subtitles"][0]["id"], "sub_01");
+
+        handle.stop();
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ui_render_audio_window_returns_the_mix_as_playable_pcm() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let project_path = create_test_fixture(dir.path())?;
+        let socket_path = dir.path().join("meditor_audio_window.sock");
+        let state =
+            LoadedDaemonSession::open(&project_path, None, DataDisclosurePolicy::default())?;
+        let mut handle = spawn_daemon(state, socket_path.clone())?;
+
+        let resp = call_unix_rpc(
+            &socket_path,
+            "ui.render_audio_window",
+            json!({ "start_us": 1_000_000, "end_us": 2_000_000 }),
+        )?;
+        let result = resp.result.expect("audio window result");
+        assert_eq!(result["sample_rate"], 48_000);
+        assert_eq!(result["channels"], 2);
+        let pcm = BASE64.decode(result["pcm_s16le_base64"].as_str().unwrap())?;
+        assert_eq!(pcm.len(), 48_000 * 2 * 2, "one second of stereo s16le");
+        let peak = pcm
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| i16::from_le_bytes(*b).unsigned_abs())
+            .max()
+            .unwrap();
+        assert!(
+            peak > 1_000,
+            "the fixture speech burst must be audible, peak {peak}"
+        );
+
+        let empty = call_unix_rpc(
+            &socket_path,
+            "ui.render_audio_window",
+            json!({ "start_us": 2_000_000, "end_us": 2_000_000 }),
+        )?;
+        assert_eq!(
+            empty.error.expect("empty window is rejected").code,
+            INVALID_PARAMS
+        );
+
+        let tools = call_unix_rpc(&socket_path, "mcp.tools.list", json!({}))?;
+        assert!(
+            !tools.result.unwrap()["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"].as_str().unwrap_or("").contains("audio_window"))
+        );
 
         handle.stop();
         Ok(())
