@@ -4,7 +4,7 @@
 //! [`crate::proposal::McpProposalService`] cannot expose proposal acceptance.
 
 use crate::{
-    history::{Edit, EditTarget},
+    history::{ChangeActor, Edit, EditTarget, summarize_edit_batch},
     proposal::{
         Annotation, AnnotationId, AnnotationStatus, AnnotationTarget, EditingSession, Proposal,
         ProposalError, ProposalId, ProposalStatus, Revision, VerificationStatus,
@@ -19,6 +19,7 @@ pub struct AcceptOutcome {
     pub committed_revision: Revision,
     pub applied_targets: Vec<EditTarget>,
     pub resolved_annotations: Vec<AnnotationId>,
+    pub history_entry_id: Option<String>,
 }
 
 pub struct HumanReviewController<'a> {
@@ -32,7 +33,16 @@ impl<'a> HumanReviewController<'a> {
 
     /// Marks the proposal [`ProposalStatus::Superseded`] if freshness check fails.
     pub fn accept_proposal(&mut self, id: &ProposalId) -> Result<AcceptOutcome, ProposalError> {
-        let (status, base_revision, expected_digests, operations, annotation_ids, verified) = {
+        let (
+            status,
+            base_revision,
+            expected_digests,
+            operations,
+            annotation_ids,
+            summary,
+            rollback_of,
+            verified,
+        ) = {
             let proposal = self
                 .session
                 .proposal(id)
@@ -47,6 +57,8 @@ impl<'a> HumanReviewController<'a> {
                 proposal.expected_digests.clone(),
                 proposal.operations.clone(),
                 proposal.annotation_ids.clone(),
+                proposal.summary.clone(),
+                proposal.rollback_of.clone(),
                 verified,
             )
         };
@@ -74,13 +86,35 @@ impl<'a> HumanReviewController<'a> {
             return Err(stale);
         }
 
-        let applied_targets = apply_edits_via_history(
+        let (touched_targets, affected_range, structural) =
+            summarize_edit_batch(&self.session.project, &operations);
+        let (applied_targets, inverse_edits) = apply_edits_via_history(
             &mut self.session.project,
             self.session.duration_us,
             &mut self.session.history,
             &operations,
         )?;
         let committed_revision = self.session.bump_revision();
+        let history_entry_id = if !inverse_edits.is_empty() {
+            Some(
+                self.session
+                    .history
+                    .record_entry(
+                        committed_revision.number.0,
+                        ChangeActor::Ai,
+                        summary,
+                        rollback_of,
+                        inverse_edits,
+                        touched_targets,
+                        affected_range,
+                        structural,
+                    )
+                    .id
+                    .clone(),
+            )
+        } else {
+            None
+        };
 
         for proposal in &mut self.session.proposals {
             if proposal.id == *id {
@@ -106,6 +140,7 @@ impl<'a> HumanReviewController<'a> {
             committed_revision,
             applied_targets,
             resolved_annotations,
+            history_entry_id,
         })
     }
 
@@ -153,15 +188,30 @@ impl<'a> HumanReviewController<'a> {
         &mut self,
         edit: Edit,
     ) -> Result<Option<(Revision, EditTarget)>, ProposalError> {
+        let (touched_targets, affected_range, structural) =
+            summarize_edit_batch(&self.session.project, std::slice::from_ref(&edit));
         let applied = self
             .session
             .history
-            .apply(&mut self.session.project, self.session.duration_us, edit)
+            .apply_with_inverse(&mut self.session.project, self.session.duration_us, edit)
             .map_err(|error| ProposalError::ValidationFailed {
                 operation_index: 0,
                 reason: error.to_string(),
             })?;
-        Ok(applied.map(|target| (self.session.bump_revision(), target)))
+        Ok(applied.map(|(target, inverse)| {
+            let rev = self.session.bump_revision();
+            self.session.history.record_entry(
+                rev.number.0,
+                ChangeActor::Human,
+                format!("人手微調整 ({:?})", target),
+                None,
+                vec![inverse],
+                touched_targets,
+                affected_range,
+                structural,
+            );
+            (rev, target)
+        }))
     }
 
     pub fn undo(&mut self) -> Result<Option<(Revision, EditTarget)>> {

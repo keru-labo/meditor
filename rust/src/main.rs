@@ -666,7 +666,7 @@ impl Editor {
             }
             EditTarget::Clip => self.refresh_clip(ui, before.source_start_us),
             EditTarget::SubtitleStyle => show_subtitle_style(ui, &loaded.project.subtitle_style),
-            EditTarget::AudioTrack(_) => {}
+            EditTarget::AudioTrack(_) | _ => {}
         }
         self.refresh_history_controls(ui);
         ui.set_status(

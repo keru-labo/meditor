@@ -4,7 +4,10 @@
 //! [`crate::human_review::HumanReviewController`] commits a proposal to a [`Revision`].
 
 use crate::{
-    history::{Edit, EditHistory, EditTarget},
+    history::{
+        Edit, EditHistory, EditTarget, HistoryEntry, ImpactedDescendant, RollbackAnalysis,
+        RollbackPolicy,
+    },
     project::{
         AudioClip, Caption, ClipRange, ProcessingGraph, Project, Track, VideoCanvas, VideoClip,
         VideoTrack,
@@ -309,6 +312,23 @@ pub struct Proposal {
     pub focus_timestamps_us: Vec<i64>,
     pub reject_reason: Option<String>,
     pub committed_revision: Option<RevisionNumber>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_of: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProposeRollbackRequest {
+    pub base_revision: RevisionNumber,
+    pub target_history_entry_id: String,
+    pub dependency_policy: RollbackPolicy,
+    pub confirm_cascade: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposeRollbackOutcome {
+    pub analysis: RollbackAnalysis,
+    pub proposal_id: Option<ProposalId>,
+    pub status: &'static str,
 }
 
 #[derive(Clone, Debug)]
@@ -351,6 +371,12 @@ pub enum ProposalError {
         proposal_id: ProposalId,
     },
     ProposalNotFound(ProposalId),
+    DependencyConflict {
+        target_history_entry_id: String,
+        impacted_descendants: Vec<ImpactedDescendant>,
+        requires_explicit_confirmation: bool,
+    },
+    HistoryEntryNotFound(String),
 }
 
 impl ProposalError {
@@ -361,6 +387,8 @@ impl ProposalError {
             Self::InvalidTransition { .. } => "INVALID_TRANSITION",
             Self::VerificationRequired { .. } => "VERIFICATION_REQUIRED",
             Self::ProposalNotFound(_) => "PROPOSAL_NOT_FOUND",
+            Self::DependencyConflict { .. } => "DEPENDENCY_CONFLICT",
+            Self::HistoryEntryNotFound(_) => "VALIDATION_FAILED",
         }
     }
 }
@@ -399,6 +427,18 @@ impl fmt::Display for ProposalError {
                 proposal_id.0
             ),
             Self::ProposalNotFound(id) => write!(f, "PROPOSAL_NOT_FOUND: {}", id.0),
+            Self::DependencyConflict {
+                target_history_entry_id,
+                impacted_descendants,
+                ..
+            } => write!(
+                f,
+                "DEPENDENCY_CONFLICT: rollback of {target_history_entry_id} impacts {} descendant change(s)",
+                impacted_descendants.len()
+            ),
+            Self::HistoryEntryNotFound(id) => {
+                write!(f, "VALIDATION_FAILED: history entry not found: {id}")
+            }
         }
     }
 }
@@ -557,21 +597,24 @@ pub(crate) fn apply_edits_via_history(
     duration_us: i64,
     history: &mut EditHistory,
     operations: &[Edit],
-) -> Result<Vec<EditTarget>, ProposalError> {
+) -> Result<(Vec<EditTarget>, Vec<Edit>), ProposalError> {
     validate_operations_atomically(project, duration_us, operations)?;
     let mut targets = Vec::with_capacity(operations.len());
+    let mut inverse_edits = Vec::with_capacity(operations.len());
     for (operation_index, edit) in operations.iter().enumerate() {
         let applied = history
-            .apply(project, duration_us, edit.clone())
+            .apply_with_inverse(project, duration_us, edit.clone())
             .map_err(|error| ProposalError::ValidationFailed {
                 operation_index,
                 reason: error.to_string(),
             })?;
-        if let Some(target) = applied {
+        if let Some((target, inverse)) = applied {
             targets.push(target);
+            inverse_edits.push(inverse);
         }
     }
-    Ok(targets)
+    inverse_edits.reverse();
+    Ok((targets, inverse_edits))
 }
 
 /// Omits accept/reject methods and `&mut EditingSession` access so `meditor-mcp`
@@ -627,6 +670,10 @@ impl<'a> McpProposalService<'a> {
         self.session.proposal(id)
     }
 
+    pub fn history_entries(&self) -> &[HistoryEntry] {
+        self.session.history().entries()
+    }
+
     pub fn resolve_project(
         &self,
         proposal_id: Option<&ProposalId>,
@@ -680,8 +727,144 @@ impl<'a> McpProposalService<'a> {
             focus_timestamps_us: Vec::new(),
             reject_reason: None,
             committed_revision: None,
+            rollback_of: None,
         });
         Ok(self.session.proposals.last().expect("just pushed proposal"))
+    }
+
+    pub fn propose_rollback(
+        &mut self,
+        request: ProposeRollbackRequest,
+    ) -> Result<ProposeRollbackOutcome, ProposalError> {
+        let current_digest = self.session.revision.state_digest.clone();
+        self.session.check_freshness(
+            request.base_revision,
+            &ExpectedDigests {
+                timeline: Some(current_digest),
+                ..Default::default()
+            },
+        )?;
+        let analysis = self
+            .session
+            .history
+            .analyze_rollback(&request.target_history_entry_id)
+            .map_err(|_| {
+                ProposalError::HistoryEntryNotFound(request.target_history_entry_id.clone())
+            })?;
+
+        match request.dependency_policy {
+            RollbackPolicy::InspectOnly => Ok(ProposeRollbackOutcome {
+                analysis,
+                proposal_id: None,
+                status: "inspected",
+            }),
+            RollbackPolicy::PreserveIndependent => {
+                if !analysis.impacted_descendants.is_empty() {
+                    return Err(ProposalError::DependencyConflict {
+                        target_history_entry_id: analysis.target_history_entry_id,
+                        impacted_descendants: analysis.impacted_descendants,
+                        requires_explicit_confirmation: true,
+                    });
+                }
+                let ops = self
+                    .session
+                    .history
+                    .build_rollback_edits(&request.target_history_entry_id, false)
+                    .map_err(|err| ProposalError::ValidationFailed {
+                        operation_index: 0,
+                        reason: err.to_string(),
+                    })?;
+                validate_operations_atomically(
+                    &self.session.project,
+                    self.session.duration_us,
+                    &ops,
+                )?;
+                let id = self.session.allocate_proposal_id();
+                let expected_digests = ExpectedDigests {
+                    timeline: Some(self.session.revision.state_digest.clone()),
+                    ..Default::default()
+                };
+                self.session.proposals.push(Proposal {
+                    id: id.clone(),
+                    version: 1,
+                    base_revision: request.base_revision,
+                    expected_digests,
+                    summary: format!("差し戻し: {}", analysis.target_summary),
+                    rationale: format!(
+                        "履歴 {} ({}) の差し戻し（独立した後続変更は保持）",
+                        analysis.target_history_entry_id, analysis.target_summary
+                    ),
+                    annotation_ids: Vec::new(),
+                    operations: ops,
+                    status: ProposalStatus::Draft,
+                    evidence: None,
+                    review_note: None,
+                    focus_timestamps_us: Vec::new(),
+                    reject_reason: None,
+                    committed_revision: None,
+                    rollback_of: Some(request.target_history_entry_id),
+                });
+                Ok(ProposeRollbackOutcome {
+                    analysis,
+                    proposal_id: Some(id),
+                    status: "draft",
+                })
+            }
+            RollbackPolicy::CascadeWithConfirmation => {
+                if !analysis.impacted_descendants.is_empty() && !request.confirm_cascade {
+                    return Ok(ProposeRollbackOutcome {
+                        analysis,
+                        proposal_id: None,
+                        status: "confirmation_required",
+                    });
+                }
+                let ops = self
+                    .session
+                    .history
+                    .build_rollback_edits(&request.target_history_entry_id, true)
+                    .map_err(|err| ProposalError::ValidationFailed {
+                        operation_index: 0,
+                        reason: err.to_string(),
+                    })?;
+                validate_operations_atomically(
+                    &self.session.project,
+                    self.session.duration_us,
+                    &ops,
+                )?;
+                let id = self.session.allocate_proposal_id();
+                let expected_digests = ExpectedDigests {
+                    timeline: Some(self.session.revision.state_digest.clone()),
+                    ..Default::default()
+                };
+                self.session.proposals.push(Proposal {
+                    id: id.clone(),
+                    version: 1,
+                    base_revision: request.base_revision,
+                    expected_digests,
+                    summary: format!("依存込み差し戻し: {}", analysis.target_summary),
+                    rationale: format!(
+                        "履歴 {} ({}) および依存する後続変更 {} 件の差し戻し",
+                        analysis.target_history_entry_id,
+                        analysis.target_summary,
+                        analysis.impacted_descendants.len()
+                    ),
+                    annotation_ids: Vec::new(),
+                    operations: ops,
+                    status: ProposalStatus::Draft,
+                    evidence: None,
+                    review_note: None,
+                    focus_timestamps_us: Vec::new(),
+                    reject_reason: None,
+                    committed_revision: None,
+                    rollback_of: Some(request.target_history_entry_id),
+                });
+                Ok(ProposeRollbackOutcome {
+                    analysis,
+                    proposal_id: Some(id),
+                    status: "draft",
+                })
+            }
+        }
     }
 
     pub fn update_proposal(

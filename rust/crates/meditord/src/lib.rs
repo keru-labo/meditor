@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod media;
+pub(crate) mod ops;
 pub mod rpc;
 pub mod tools;
 
@@ -422,6 +423,7 @@ fn dispatch_rpc(
                         "committed_revision": outcome.committed_revision.number.0,
                         "state_digest": outcome.committed_revision.state_digest.0,
                         "resolved_annotations": outcome.resolved_annotations.iter().map(|a| a.0.clone()).collect::<Vec<_>>(),
+                        "history_entry_id": outcome.history_entry_id,
                     }),
                 )),
                 Err(err) => {
@@ -705,6 +707,116 @@ fn describe_edit_change(
             "target_timestamp_us": 0,
             "before": "現在スタイル",
             "after": "更新スタイル",
+        }),
+        Edit::AudioTrackOffset {
+            track_index,
+            track_name,
+            offset_us,
+        } => {
+            let before_us = committed
+                .audio
+                .get(*track_index)
+                .map(|t| t.offset_us)
+                .unwrap_or(0);
+            json!({
+                "operation_index": operation_index,
+                "kind": "audio_track_offset",
+                "target_label": format!("音声 {track_name}"),
+                "target_timestamp_us": 0,
+                "before": format!("{} us", before_us),
+                "after": format!("{} us", offset_us),
+            })
+        }
+        Edit::AudioTrackMute { track_name, muted } => json!({
+            "operation_index": operation_index,
+            "kind": "audio_track_mute",
+            "target_label": format!("音声 {track_name}"),
+            "target_timestamp_us": 0,
+            "before": if committed.is_audio_track_muted(track_name) { "ミュート" } else { "有効" },
+            "after": if *muted { "ミュート" } else { "有効" },
+        }),
+        Edit::VideoClipSlot { clip_id, clip } => {
+            let target_ts = clip.as_ref().map(|c| c.timeline_start_us).unwrap_or(0);
+            let after = clip
+                .as_ref()
+                .map(|c| {
+                    format!(
+                        "{}-{} @{} ({:.2}x)",
+                        format_sec(c.source_start_us),
+                        format_sec(c.source_end_us),
+                        format_sec(c.timeline_start_us),
+                        c.speed
+                    )
+                })
+                .unwrap_or_else(|| "削除".to_owned());
+            json!({
+                "operation_index": operation_index,
+                "kind": "video_clip",
+                "target_label": format!("映像クリップ {clip_id}"),
+                "target_timestamp_us": target_ts,
+                "before": "変更前",
+                "after": after,
+            })
+        }
+        Edit::AudioClipSlot { clip_id, clip } => {
+            let target_ts = clip.as_ref().map(|c| c.timeline_start_us).unwrap_or(0);
+            json!({
+                "operation_index": operation_index,
+                "kind": "audio_clip",
+                "target_label": format!("音声クリップ {clip_id}"),
+                "target_timestamp_us": target_ts,
+                "before": "変更前",
+                "after": if clip.is_some() { "更新" } else { "削除" },
+            })
+        }
+        Edit::CaptionSlot {
+            caption_id,
+            caption,
+        } => {
+            let target_ts = caption.as_ref().map(|c| c.start_us).unwrap_or(0);
+            json!({
+                "operation_index": operation_index,
+                "kind": "caption_slot",
+                "target_label": format!("字幕 {caption_id}"),
+                "target_timestamp_us": target_ts,
+                "before": "変更前",
+                "after": caption.as_ref().map(|c| c.text.clone()).unwrap_or_else(|| "削除".to_owned()),
+            })
+        }
+        Edit::ScopedSubtitleStyle { scope, .. } => json!({
+            "operation_index": operation_index,
+            "kind": "scoped_subtitle_style",
+            "target_label": format!("字幕スタイル ({})", scope.dependency_key()),
+            "target_timestamp_us": 0,
+            "before": "変更前",
+            "after": "更新スタイル",
+        }),
+        Edit::GraphNodeSlot { node_id, node, .. } => json!({
+            "operation_index": operation_index,
+            "kind": "graph_node",
+            "target_label": format!("処理ノード {node_id}"),
+            "target_timestamp_us": 0,
+            "before": "変更前",
+            "after": node.as_ref().map(|n| n.filter.clone()).unwrap_or_else(|| "削除".to_owned()),
+        }),
+        Edit::GraphConnectionSlot {
+            connection,
+            present,
+        } => json!({
+            "operation_index": operation_index,
+            "kind": "graph_connection",
+            "target_label": format!("接続 {} -> {}", connection.from_node_id, connection.to_node_id),
+            "target_timestamp_us": 0,
+            "before": if *present { "未接続" } else { "接続済み" },
+            "after": if *present { "接続" } else { "解除" },
+        }),
+        Edit::VideoCanvas(canvas) => json!({
+            "operation_index": operation_index,
+            "kind": "video_canvas",
+            "target_label": "映像キャンバス",
+            "target_timestamp_us": 0,
+            "before": committed.canvas.aspect_ratio.as_str(),
+            "after": canvas.aspect_ratio.as_str(),
         }),
     }
 }

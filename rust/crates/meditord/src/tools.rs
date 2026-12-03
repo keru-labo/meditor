@@ -3,19 +3,21 @@
 //! Imports [`McpProposalService`] instead of `HumanReviewController` so no MCP tool can
 //! accept or reject a proposal at compile time.
 
-use crate::media::{
-    self, CompareFramesParams, FrameInspectParams, ImageFormat, LOUDNESS_STANDARD, LoudnessParams,
-    TimeBasis, VideoProbeInfo, WaveformParams,
+use crate::{
+    media::{
+        self, CompareFramesParams, FrameInspectParams, ImageFormat, LOUDNESS_STANDARD,
+        LoudnessParams, TimeBasis, VideoProbeInfo, WaveformParams,
+    },
+    ops::translate_operations,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use meditor_core::{
-    history::Edit,
-    project::{ClipRange, Project},
+    project::Project,
     proposal::{
         AnnotationId, DataDisclosurePolicy, EvidenceId, ExpectedDigests, McpProposalService,
         ProposalError, ProposalId, ProposeEditsRequest, RevisionNumber, UpdateProposalRequest,
         VerificationCheckResult, VerificationStatus, compute_caption_digest, compute_track_digest,
-        db_to_linear_gain, linear_gain_to_db,
+        linear_gain_to_db,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -147,6 +149,27 @@ impl ToolError {
             ProposalError::ProposalNotFound(id) => {
                 Self::new("PROPOSAL_NOT_FOUND", format!("編集提案が見つかりません: {}", id.0))
                     .with_detail("proposal_id", json!(id.0))
+            }
+            ProposalError::DependencyConflict {
+                target_history_entry_id,
+                impacted_descendants,
+                requires_explicit_confirmation,
+            } => Self::new(
+                "DEPENDENCY_CONFLICT",
+                format!(
+                    "履歴 {target_history_entry_id} の差し戻しには依存する後続変更が {} 件あるため確認が必要です",
+                    impacted_descendants.len()
+                ),
+            )
+            .with_detail("target_history_entry_id", json!(target_history_entry_id))
+            .with_detail("impacted_descendants", json!(impacted_descendants))
+            .with_detail(
+                "requires_explicit_confirmation",
+                json!(requires_explicit_confirmation),
+            ),
+            ProposalError::HistoryEntryNotFound(id) => {
+                Self::new("VALIDATION_FAILED", format!("作業履歴の変更 ID が見つかりません: {id}"))
+                    .with_detail("target_history_entry_id", json!(id))
             }
         }
     }
@@ -1189,349 +1212,6 @@ fn handle_read_annotations(mcp: &McpProposalService<'_>, args: &Value) -> ToolCa
     }))
 }
 
-struct TranslatedBatch {
-    edits: Vec<Edit>,
-    affected_subtitles: BTreeSet<String>,
-    affected_tracks: BTreeSet<String>,
-    clip_changed: bool,
-    style_changed: bool,
-    affected_range_us: Option<[i64; 2]>,
-}
-
-fn translate_operations(
-    base_project: &Project,
-    duration_us: i64,
-    ops: &[Value],
-) -> Result<TranslatedBatch, ToolError> {
-    if ops.is_empty() {
-        return Err(ToolError::new(
-            "VALIDATION_FAILED",
-            "operations には 1 件以上の編集操作が必要です",
-        )
-        .with_detail("operation_index", json!(0)));
-    }
-
-    let mut working = base_project.clone();
-    let mut edits = Vec::new();
-    let mut affected_subtitles = BTreeSet::new();
-    let mut affected_tracks = BTreeSet::new();
-    let mut clip_changed = false;
-    let mut style_changed = false;
-    let mut min_us: Option<i64> = None;
-    let mut max_us: Option<i64> = None;
-
-    let mut record_span = |start: i64, end: i64| {
-        min_us = Some(min_us.map_or(start, |cur| cur.min(start)));
-        max_us = Some(max_us.map_or(end, |cur| cur.max(end)));
-    };
-
-    for (op_idx, op_val) in ops.iter().enumerate() {
-        let Some(op_name) = op_val.get("op").and_then(Value::as_str) else {
-            return Err(ToolError::new(
-                "VALIDATION_FAILED",
-                "各編集操作には op フィールドが必須です",
-            )
-            .with_detail("operation_index", json!(op_idx)));
-        };
-        match op_name {
-            "subtitle.update" => {
-                let subtitle_id = op_val
-                    .get("subtitle_id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        ToolError::new(
-                            "VALIDATION_FAILED",
-                            "subtitle.update には subtitle_id が必須です",
-                        )
-                        .with_detail("operation_index", json!(op_idx))
-                    })?;
-                let (row, current) = working
-                    .captions
-                    .iter()
-                    .enumerate()
-                    .find(|(_, c)| c.id == subtitle_id)
-                    .map(|(i, c)| (i, c.clone()))
-                    .ok_or_else(|| {
-                        ToolError::new(
-                            "VALIDATION_FAILED",
-                            format!("対象の字幕が見つかりません: {subtitle_id}"),
-                        )
-                        .with_detail("operation_index", json!(op_idx))
-                    })?;
-
-                let new_speaker = op_val.get("speaker").and_then(Value::as_str);
-                let new_text = op_val.get("text").and_then(Value::as_str);
-                let new_start = op_val.get("start_us").and_then(Value::as_i64);
-                let new_end = op_val.get("end_us").and_then(Value::as_i64);
-
-                if new_speaker.is_none()
-                    && new_text.is_none()
-                    && new_start.is_none()
-                    && new_end.is_none()
-                {
-                    return Err(ToolError::new(
-                        "VALIDATION_FAILED",
-                        "subtitle.update には speaker / text / start_us / end_us のいずれかが必要です",
-                    )
-                    .with_detail("operation_index", json!(op_idx)));
-                }
-
-                record_span(current.start_us, current.end_us);
-                if new_speaker.is_some() || new_text.is_some() {
-                    let speaker = new_speaker.unwrap_or(&current.speaker).to_owned();
-                    let text = new_text.unwrap_or(&current.text).to_owned();
-                    working.captions[row].speaker = speaker.clone();
-                    working.captions[row].text = text.clone();
-                    edits.push(Edit::Caption {
-                        row,
-                        id: subtitle_id.to_owned(),
-                        speaker,
-                        text,
-                    });
-                }
-                if new_start.is_some() || new_end.is_some() {
-                    let start_us = new_start.unwrap_or(current.start_us);
-                    let end_us = new_end.unwrap_or(current.end_us);
-                    if start_us < 0 || start_us >= end_us {
-                        return Err(ToolError::new(
-                            "VALIDATION_FAILED",
-                            format!("字幕 {subtitle_id} の時刻 [{start_us}, {end_us}) が無効です"),
-                        )
-                        .with_detail("operation_index", json!(op_idx)));
-                    }
-                    record_span(start_us, end_us);
-                    working.captions[row].start_us = start_us;
-                    working.captions[row].end_us = end_us;
-                    edits.push(Edit::CaptionTiming {
-                        row,
-                        id: subtitle_id.to_owned(),
-                        start_us,
-                        end_us,
-                    });
-                }
-                affected_subtitles.insert(subtitle_id.to_owned());
-            }
-            "subtitle.shift_batch" => {
-                let ids = op_val
-                    .get("subtitle_ids")
-                    .and_then(Value::as_array)
-                    .filter(|arr| !arr.is_empty())
-                    .ok_or_else(|| {
-                        ToolError::new(
-                            "VALIDATION_FAILED",
-                            "subtitle.shift_batch には 1 件以上の subtitle_ids が必須です",
-                        )
-                        .with_detail("operation_index", json!(op_idx))
-                    })?;
-                let delta_us = op_val
-                    .get("delta_us")
-                    .and_then(Value::as_i64)
-                    .ok_or_else(|| {
-                        ToolError::new(
-                            "VALIDATION_FAILED",
-                            "subtitle.shift_batch には整数 delta_us が必須です",
-                        )
-                        .with_detail("operation_index", json!(op_idx))
-                    })?;
-                for id_val in ids {
-                    let Some(subtitle_id) = id_val.as_str() else {
-                        return Err(ToolError::new(
-                            "VALIDATION_FAILED",
-                            "subtitle_ids は文字列配列で指定してください",
-                        )
-                        .with_detail("operation_index", json!(op_idx)));
-                    };
-                    let (row, current) = working
-                        .captions
-                        .iter()
-                        .enumerate()
-                        .find(|(_, c)| c.id == subtitle_id)
-                        .map(|(i, c)| (i, c.clone()))
-                        .ok_or_else(|| {
-                            ToolError::new(
-                                "VALIDATION_FAILED",
-                                format!("対象の字幕が見つかりません: {subtitle_id}"),
-                            )
-                            .with_detail("operation_index", json!(op_idx))
-                        })?;
-                    let start_us = current.start_us.saturating_add(delta_us);
-                    let end_us = current.end_us.saturating_add(delta_us);
-                    if start_us < 0 || start_us >= end_us {
-                        return Err(ToolError::new(
-                            "VALIDATION_FAILED",
-                            format!("シフト後の字幕時刻 [{start_us}, {end_us}) が無効です"),
-                        )
-                        .with_detail("operation_index", json!(op_idx)));
-                    }
-                    record_span(current.start_us, current.end_us);
-                    record_span(start_us, end_us);
-                    working.captions[row].start_us = start_us;
-                    working.captions[row].end_us = end_us;
-                    edits.push(Edit::CaptionTiming {
-                        row,
-                        id: subtitle_id.to_owned(),
-                        start_us,
-                        end_us,
-                    });
-                    affected_subtitles.insert(subtitle_id.to_owned());
-                }
-            }
-            "clip.set_range" => {
-                let clear = op_val
-                    .get("clear")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let next_clip = if clear {
-                    None
-                } else {
-                    let start = op_val
-                        .get("source_start_us")
-                        .and_then(Value::as_i64)
-                        .ok_or_else(|| {
-                            ToolError::new(
-                                "VALIDATION_FAILED",
-                                "clip.set_range には source_start_us が必須です",
-                            )
-                            .with_detail("operation_index", json!(op_idx))
-                        })?;
-                    let end = op_val
-                        .get("source_end_us")
-                        .and_then(Value::as_i64)
-                        .ok_or_else(|| {
-                            ToolError::new(
-                                "VALIDATION_FAILED",
-                                "clip.set_range には source_end_us が必須です",
-                            )
-                            .with_detail("operation_index", json!(op_idx))
-                        })?;
-                    let range = ClipRange {
-                        source_start_us: start,
-                        source_end_us: end,
-                    };
-                    if !range.valid_for(duration_us) {
-                        return Err(ToolError::new(
-                            "VALIDATION_FAILED",
-                            format!("クリップ区間 [{start}, {end}) は素材長 {duration_us} us に対して無効です"),
-                        )
-                        .with_detail("operation_index", json!(op_idx)));
-                    }
-                    record_span(0, range.duration());
-                    Some(range)
-                };
-                working.clip = next_clip;
-                clip_changed = true;
-                edits.push(Edit::Clip(next_clip));
-            }
-            "audio.set_track_gain" => {
-                let track_id = op_val
-                    .get("track_id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        ToolError::new(
-                            "VALIDATION_FAILED",
-                            "audio.set_track_gain には track_id が必須です",
-                        )
-                        .with_detail("operation_index", json!(op_idx))
-                    })?;
-                let (track_index, _) = working
-                    .audio
-                    .iter()
-                    .enumerate()
-                    .find(|(_, t)| t.name == track_id)
-                    .ok_or_else(|| {
-                        ToolError::new(
-                            "VALIDATION_FAILED",
-                            format!("対象の音声トラックが見つかりません: {track_id}"),
-                        )
-                        .with_detail("operation_index", json!(op_idx))
-                    })?;
-                let linear_gain =
-                    if let Some(gain_db) = op_val.get("gain_db").and_then(Value::as_f64) {
-                        db_to_linear_gain(gain_db).map_err(|reason| {
-                            ToolError::new("VALIDATION_FAILED", reason)
-                                .with_detail("operation_index", json!(op_idx))
-                        })?
-                    } else if let Some(gain) = op_val.get("gain").and_then(Value::as_f64) {
-                        if !gain.is_finite() || !(0.0..=4.0).contains(&gain) {
-                            return Err(ToolError::new(
-                                "VALIDATION_FAILED",
-                                format!("gain ({gain}) は 0.0〜4.0 の範囲で指定してください"),
-                            )
-                            .with_detail("operation_index", json!(op_idx)));
-                        }
-                        gain
-                    } else {
-                        return Err(ToolError::new(
-                            "VALIDATION_FAILED",
-                            "audio.set_track_gain には gain_db または gain が必須です",
-                        )
-                        .with_detail("operation_index", json!(op_idx)));
-                    };
-                working.audio[track_index].gain = linear_gain;
-                affected_tracks.insert(track_id.to_owned());
-                edits.push(Edit::AudioTrackGain {
-                    track_index,
-                    track_name: track_id.to_owned(),
-                    gain: linear_gain,
-                });
-            }
-            "subtitle.set_style" => {
-                let mut style = working.subtitle_style.clone();
-                if let Some(family) = op_val.get("font_family").and_then(Value::as_str) {
-                    style.font_family = family.to_owned();
-                }
-                if let Some(size) = op_val.get("font_size").and_then(Value::as_u64) {
-                    style.font_size = size.min(u64::from(u16::MAX)) as u16;
-                }
-                if let Some(color) = parse_rgb(op_val.get("text_color")) {
-                    style.text_color = color;
-                }
-                if let Some(color) = parse_rgb(op_val.get("outline_color")) {
-                    style.outline_color = color;
-                }
-                if let Some(width) = op_val.get("outline_width").and_then(Value::as_u64) {
-                    style.outline_width = width.min(u64::from(u8::MAX)) as u8;
-                }
-                if let Err(err) = style.validate() {
-                    return Err(ToolError::new("VALIDATION_FAILED", err.to_string())
-                        .with_detail("operation_index", json!(op_idx)));
-                }
-                working.subtitle_style = style.clone();
-                style_changed = true;
-                edits.push(Edit::SubtitleStyle(style));
-            }
-            other => {
-                return Err(ToolError::new(
-                    "VALIDATION_FAILED",
-                    format!("Phase 1 では未対応の編集操作です: {other}"),
-                )
-                .with_detail("operation_index", json!(op_idx)));
-            }
-        }
-    }
-
-    Ok(TranslatedBatch {
-        edits,
-        affected_subtitles,
-        affected_tracks,
-        clip_changed,
-        style_changed,
-        affected_range_us: min_us.zip(max_us).map(|(a, b)| [a, b]),
-    })
-}
-
-fn parse_rgb(val: Option<&Value>) -> Option<[u8; 3]> {
-    let arr = val?.as_array()?;
-    if arr.len() != 3 {
-        return None;
-    }
-    Some([
-        arr[0].as_u64()?.try_into().ok()?,
-        arr[1].as_u64()?.try_into().ok()?,
-        arr[2].as_u64()?.try_into().ok()?,
-    ])
-}
-
 fn parse_expected_digests(args: &Value) -> Result<ExpectedDigests, ToolError> {
     let Some(val) = args.get("expected_digests") else {
         return Err(ToolError::new(
@@ -1608,8 +1288,11 @@ fn handle_propose_edits(mcp: &mut McpProposalService<'_>, args: &Value) -> ToolC
             "affected_targets": {
                 "subtitles": batch.affected_subtitles.into_iter().collect::<Vec<_>>(),
                 "tracks": batch.affected_tracks.into_iter().collect::<Vec<_>>(),
+                "clips": batch.affected_clips.into_iter().collect::<Vec<_>>(),
+                "nodes": batch.affected_nodes.into_iter().collect::<Vec<_>>(),
                 "clip_changed": batch.clip_changed,
                 "subtitle_style_changed": batch.style_changed,
+                "canvas_changed": batch.canvas_changed,
                 "affected_timeline_range_us": batch.affected_range_us,
             },
             "auto_warnings": [],
@@ -1669,8 +1352,11 @@ fn handle_update_proposal(mcp: &mut McpProposalService<'_>, args: &Value) -> Too
             "affected_targets": {
                 "subtitles": batch.affected_subtitles.into_iter().collect::<Vec<_>>(),
                 "tracks": batch.affected_tracks.into_iter().collect::<Vec<_>>(),
+                "clips": batch.affected_clips.into_iter().collect::<Vec<_>>(),
+                "nodes": batch.affected_nodes.into_iter().collect::<Vec<_>>(),
                 "clip_changed": batch.clip_changed,
                 "subtitle_style_changed": batch.style_changed,
+                "canvas_changed": batch.canvas_changed,
                 "affected_timeline_range_us": batch.affected_range_us,
             },
         })),
