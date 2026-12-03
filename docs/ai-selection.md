@@ -1,6 +1,6 @@
 # Codex による単一クリップ選択
 
-meditor は Codex CLI の App Server を起動し、標準入出力の JSON-RPC で素材区間を一つ選ぶ。編集結果は整数マイクロ秒の開始・終了、または該当なしを表す JSON として受け取る。素材の範囲内にある有効な結果だけを適用する。 [接続方式の ADR](adr/0003-codex-app-server.md) · [Codex App Server の公式仕様](https://developers.openai.com/codex/app-server/) · [Codex CLI 0.171.0](https://github.com/openai/codex/releases/tag/rust-v0.171.0)
+meditor は Codex CLI の App Server を起動し、標準入出力の JSON-RPC で素材区間を一つ選ぶ。編集結果は整数マイクロ秒の開始・終了、または該当なしを表す JSON として受け取る。素材の範囲内にある有効な結果だけを適用する。 [Codex App Server の公式仕様](https://developers.openai.com/codex/app-server/) · [Codex CLI 0.171.0](https://github.com/openai/codex/releases/tag/rust-v0.171.0)
 
 ## Windows で試す
 
