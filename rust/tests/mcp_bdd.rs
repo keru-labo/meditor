@@ -9,8 +9,9 @@ use meditor_core::{
     project::{Caption, ClipRange, Project, SECOND, Track},
     proposal::{
         AnnotationId, AnnotationStatus, AnnotationTarget, DataDisclosurePolicy, EditingSession,
-        McpProposalService, ProposalError, ProposalId, ProposalStatus, ProposeEditsRequest,
-        RevisionNumber, VerificationCheckResult, VerificationStatus, linear_gain_to_db,
+        ExportJobId, ExportJobStatus, McpProposalService, ProposalError, ProposalId,
+        ProposalStatus, ProposeEditsRequest, RevisionNumber, VerificationCheckResult,
+        VerificationStatus, linear_gain_to_db,
     },
 };
 use meditord::{LoadedDaemonSession, tools::ToolCallOutput};
@@ -18,7 +19,8 @@ use regex::Regex;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    path::Path,
+    env, fs,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 use tempfile::TempDir;
@@ -104,8 +106,8 @@ fn mcp_bdd() -> Result<()> {
         "unexpected @planned scenarios: {planned:?}"
     );
     ensure!(
-        executed == 6,
-        "expected 6 executable mcp-editing scenarios, executed {executed}"
+        executed == 11,
+        "expected 11 executable mcp-editing scenarios, executed {executed}"
     );
     Ok(())
 }
@@ -168,10 +170,40 @@ fn sample_session(caption_text: &str) -> Result<EditingSession> {
     Ok(EditingSession::new(project, DURATION))
 }
 
-fn create_media_daemon_session(
+fn compile_bdd_mock_whisper(dir: &Path) -> Result<PathBuf> {
+    let bin = dir.join(format!("bdd_mock_whisper{}", env::consts::EXE_SUFFIX));
+    let src = dir.join("bdd_mock_whisper.rs");
+    fs::write(
+        &src,
+        r#"
+use std::fs;
+fn main() {
+    fs::write(
+        "transcript.srt",
+        "1\n00:00:00,200 --> 00:00:00,900\n自動文字起こし字幕\n\n2\n00:00:01,500 --> 00:00:02,400\n後半の自動文字起こし\n\n",
+    ).unwrap();
+}
+"#,
+    )?;
+    let out = Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .args(["--edition", "2024"])
+        .arg(&src)
+        .arg("-o")
+        .arg(&bin)
+        .output()?;
+    ensure!(
+        out.status.success(),
+        "failed to compile mock whisper: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(bin)
+}
+
+fn create_media_daemon_session_with(
     with_two_tracks: bool,
     with_clip: bool,
     policy: DataDisclosurePolicy,
+    customize: impl FnOnce(&mut Project),
 ) -> Result<(TempDir, LoadedDaemonSession)> {
     let dir = tempfile::tempdir()?;
     let video_path = dir.path().join("bdd_video.mp4");
@@ -244,10 +276,19 @@ fn create_media_daemon_session(
             4 * SECOND,
         )?;
     }
+    customize(&mut project);
     let project_path = dir.path().join("bdd_project.json");
     project.save(&project_path)?;
     let daemon = LoadedDaemonSession::open(&project_path, Some("bdd_proj".into()), policy)?;
     Ok((dir, daemon))
+}
+
+fn create_media_daemon_session(
+    with_two_tracks: bool,
+    with_clip: bool,
+    policy: DataDisclosurePolicy,
+) -> Result<(TempDir, LoadedDaemonSession)> {
+    create_media_daemon_session_with(with_two_tracks, with_clip, policy, |_| {})
 }
 
 fn parse_tool_json(output: &ToolCallOutput) -> Result<Value> {
@@ -330,6 +371,20 @@ fn run_case(steps: &[&Step], case: &Case<'_>, placeholder: &Regex) -> Result<()>
     let mut last_annotation_id: Option<AnnotationId> = None;
     let mut target_lufs: f64 = -14.0;
     let mut max_true_peak_dbtp: f64 = -1.0;
+    let mut v1_path: Option<PathBuf> = None;
+    let mut v2_path: Option<PathBuf> = None;
+    let mut loaded_v1: Option<Project> = None;
+    let mut loaded_v2: Option<Project> = None;
+    let mut rollback_entry_add_id: Option<String> = None;
+    let mut rollback_entry_trim_id: Option<String> = None;
+    let mut last_rollback_json: Option<Value> = None;
+    let mut mock_whisper_bin: Option<PathBuf> = None;
+    let mut mock_whisper_model: Option<PathBuf> = None;
+    let mut last_transcribe_json: Option<Value> = None;
+    let mut last_separate_out: Option<ToolCallOutput> = None;
+    let mut export_mp4_path: Option<PathBuf> = None;
+    let mut export_job_id: Option<String> = None;
+    let mut finished_export_status: Option<ExportJobStatus> = None;
 
     for step in steps {
         ensure!(
@@ -663,13 +718,23 @@ fn run_case(steps: &[&Step], case: &Case<'_>, placeholder: &Regex) -> Result<()>
                 let tools = mcp_tools.context("MCP tools were not inspected")?;
                 ensure!(!tools.is_empty(), "MCP tool list must not be empty");
                 ensure!(
-                    tools.contains(&"propose_edits")
-                        && tools.contains(&"submit_proposal_for_review"),
-                    "MCP tool list must expose proposal staging and review submission"
+                    tools.len() == 17,
+                    "expected 17 DESIGN §2 MCP tools, got {}: {tools:?}",
+                    tools.len()
                 );
                 ensure!(
-                    !tools.iter().any(|tool| tool.contains("accept")),
-                    "MCP tool list must never expose accept: {tools:?}"
+                    tools.contains(&"propose_edits")
+                        && tools.contains(&"submit_proposal_for_review")
+                        && tools.contains(&"propose_rollback")
+                        && tools.contains(&"run_local_media_job")
+                        && tools.contains(&"request_export"),
+                    "MCP tool list must expose proposal staging, review submission, and Phase 3 Act tools"
+                );
+                ensure!(
+                    !tools
+                        .iter()
+                        .any(|tool| tool.contains("accept") || tool.contains("approve")),
+                    "MCP tool list must never expose accept/approve: {tools:?}"
                 );
             }
             "制作者がチェック用 UI の人間用承認経路からその編集提案を承認する" =>
@@ -774,6 +839,685 @@ fn run_case(steps: &[&Step], case: &Case<'_>, placeholder: &Regex) -> Result<()>
                             subtitle_id: SUBTITLE_ID.into()
                         },
                     "annotation target mismatch"
+                );
+            }
+            "プロジェクト形式 v1 と v2 で保存された既存プロジェクトファイルがある" =>
+            {
+                let dir = tempfile::tempdir()?;
+                let p1 = dir.path().join("legacy_v1.json");
+                let p2 = dir.path().join("legacy_v2.json");
+                fs::write(
+                    &p1,
+                    serde_json::to_string_pretty(&json!({
+                        "version": 1,
+                        "video": "recording.mp4",
+                        "audio": [
+                            { "path": "voice.wav", "name": "話者A", "offset_us": 100_000, "gain": 0.8 }
+                        ],
+                        "captions": [
+                            { "id": "sub_1", "start_us": 1_200_000, "end_us": 2_400_000, "speaker": "話者A", "text": "v1 字幕" }
+                        ]
+                    }))?,
+                )?;
+                fs::write(
+                    &p2,
+                    serde_json::to_string_pretty(&json!({
+                        "version": 2,
+                        "video": "recording.mp4",
+                        "audio": [
+                            { "path": "game.wav", "name": "ゲーム音", "offset_us": 0, "gain": 0.5 },
+                            { "path": "voice.wav", "name": "話者A", "offset_us": 50_000, "gain": 1.0 }
+                        ],
+                        "clip": { "source_start_us": 2_000_000, "source_end_us": 7_000_000 },
+                        "captions": [
+                            { "id": "sub_2", "start_us": 2_500_000, "end_us": 3_800_000, "speaker": "話者A", "text": "v2 字幕" }
+                        ]
+                    }))?,
+                )?;
+                v1_path = Some(p1);
+                v2_path = Some(p2);
+                _temp_dir = Some(dir);
+            }
+            "コアが両方のプロジェクトを読み込んで v3 形式で保存し直す" => {
+                let p1 = v1_path.as_ref().context("v1 path missing")?;
+                let p2 = v2_path.as_ref().context("v2 path missing")?;
+                let mut proj1 = Project::load(p1)?;
+                let mut proj2 = Project::load(p2)?;
+                proj1.save(p1)?;
+                proj2.save(p2)?;
+                loaded_v1 = Some(Project::load(p1)?);
+                loaded_v2 = Some(Project::load(p2)?);
+            }
+            "既存のクリップ区間・字幕・音声トラック設定が欠落なく v3 モデルへ移行される" =>
+            {
+                let proj1 = loaded_v1.as_ref().context("loaded v1 missing")?;
+                let proj2 = loaded_v2.as_ref().context("loaded v2 missing")?;
+                ensure!(
+                    proj1.clip.is_none(),
+                    "v1 uncut project should remain uncut during migration"
+                );
+                ensure!(
+                    proj1.video_tracks.len() == 1,
+                    "v1 migration must populate default main video track"
+                );
+                ensure!(
+                    proj1.captions.len() == 1 && proj1.captions[0].text == "v1 字幕",
+                    "v1 captions lost during migration"
+                );
+                ensure!(
+                    proj1.audio.len() == 1 && proj1.audio[0].offset_us == 100_000,
+                    "v1 audio track lost during migration"
+                );
+                ensure!(
+                    proj2.clip
+                        == Some(ClipRange {
+                            source_start_us: 2_000_000,
+                            source_end_us: 7_000_000,
+                        }),
+                    "v2 clip range lost during migration"
+                );
+                ensure!(
+                    proj2.captions.len() == 1 && proj2.captions[0].text == "v2 字幕",
+                    "v2 captions lost during migration"
+                );
+                ensure!(
+                    proj2.audio.len() == 2 && proj2.audio[1].name == "話者A",
+                    "v2 audio tracks lost during migration"
+                );
+            }
+            "保存後のファイルは形式バージョン 3 になり、元の v1・v2 互換テストの前提を壊さない" =>
+            {
+                let p1 = v1_path.as_ref().context("v1 path missing")?;
+                let p2 = v2_path.as_ref().context("v2 path missing")?;
+                let j1: Value = serde_json::from_slice(&fs::read(p1)?)?;
+                let j2: Value = serde_json::from_slice(&fs::read(p2)?)?;
+                ensure!(j1["version"] == 3, "v1 migrated save must be version 3");
+                ensure!(j2["version"] == 3, "v2 migrated save must be version 3");
+                ensure!(
+                    j1["audio"][0]["path"] == "voice.wav" && j2["audio"][1]["path"] == "voice.wav",
+                    "relative media paths must remain preserved after v3 save"
+                );
+            }
+            "複数の見どころクリップと間の無音クリップおよび後続字幕を持つ v3 プロジェクトがある" =>
+            {
+                let (dir, d) = create_media_daemon_session_with(
+                    false,
+                    false,
+                    DataDisclosurePolicy::default(),
+                    |project| {
+                        project.captions.push(Caption {
+                            id: "sub_after_silence".into(),
+                            start_us: 2_800_000,
+                            end_us: 3_600_000,
+                            speaker: "話者A".into(),
+                            text: "無音後の見どころ".into(),
+                        });
+                    },
+                )?;
+                _temp_dir = Some(dir);
+                daemon = Some(d);
+            }
+            "外部 AI エージェントが無音クリップをリップル削除する編集提案を作成し、検証後に人間用承認経路で承認する" =>
+            {
+                let d = daemon.as_mut().context("daemon not initialized")?;
+                let digest = d.session.revision().state_digest.0.clone();
+                let prop_out = d.handle_mcp_tool_call(
+                    "propose_edits",
+                    &json!({
+                        "base_revision": 1,
+                        "expected_digests": { "timeline": digest },
+                        "summary": "複数クリップ構成＋無音リップル削除",
+                        "operations": [
+                            { "op": "clip.add", "clip_id": "clip_h1", "source_start_us": 0, "source_end_us": SECOND, "timeline_start_us": 0 },
+                            { "op": "clip.add", "clip_id": "clip_silence", "source_start_us": SECOND, "source_end_us": 2_500_000, "timeline_start_us": SECOND },
+                            { "op": "clip.add", "clip_id": "clip_h2", "source_start_us": 2_500_000, "source_end_us": 4 * SECOND, "timeline_start_us": 2_500_000 },
+                            { "op": "clip.delete", "clip_id": "clip_silence", "ripple": true }
+                        ]
+                    }),
+                );
+                ensure!(
+                    !prop_out.is_error,
+                    "propose_edits failed: {:?}",
+                    prop_out.content
+                );
+                let prop = parse_tool_json(&prop_out)?;
+                let pid = ProposalId(prop["proposal_id"].as_str().unwrap().to_owned());
+
+                let ver_out = d.handle_mcp_tool_call(
+                    "verify_proposal",
+                    &json!({
+                        "proposal_id": pid.0,
+                        "checks": [
+                            { "kind": "subtitle_overlap_and_layout" },
+                            { "kind": "ffmpeg_graph_dryrun", "range_us": [0, 2_500_000] }
+                        ]
+                    }),
+                );
+                ensure!(
+                    !ver_out.is_error,
+                    "verify_proposal failed: {:?}",
+                    ver_out.content
+                );
+                let verified = parse_tool_json(&ver_out)?;
+                ensure!(
+                    verified["overall_status"] == "pass",
+                    "expected PASS, got {verified}"
+                );
+                let ev_id = verified["evidence_id"].as_str().unwrap().to_owned();
+
+                let sub_out = d.handle_mcp_tool_call(
+                    "submit_proposal_for_review",
+                    &json!({ "proposal_id": pid.0, "evidence_id": ev_id, "review_note": "リップル削除確認" }),
+                );
+                ensure!(!sub_out.is_error, "submit failed: {:?}", sub_out.content);
+                accept_outcome =
+                    Some(HumanReviewController::new(&mut d.session).accept_proposal(&pid)?);
+                proposal_id = Some(pid);
+            }
+            "無音クリップが取り除かれ、後続のクリップと字幕のタイムライン時刻が削除長だけ前詰めされる" =>
+            {
+                let d = daemon.as_ref().context("daemon not initialized")?;
+                let clips = &d.session.project().video_clips;
+                ensure!(
+                    clips.len() == 2,
+                    "expected 2 clips after ripple delete, got {}",
+                    clips.len()
+                );
+                ensure!(
+                    clips[0].id == "clip_h1" && clips[1].id == "clip_h2",
+                    "unexpected remaining clip ids: {:?}",
+                    clips.iter().map(|c| &c.id).collect::<Vec<_>>()
+                );
+                ensure!(
+                    clips[1].timeline_start_us == SECOND,
+                    "clip_h2 should shift from 2.5s to 1.0s, got {}",
+                    clips[1].timeline_start_us
+                );
+                let sub = d
+                    .session
+                    .project()
+                    .captions
+                    .iter()
+                    .find(|c| c.id == "sub_after_silence")
+                    .context("sub_after_silence missing")?;
+                ensure!(
+                    sub.start_us == 1_300_000 && sub.end_us == 2_100_000,
+                    "subtitle should shift by -1.5s to [1.3s, 2.1s), got [{}, {})",
+                    sub.start_us,
+                    sub.end_us
+                );
+            }
+            "変更後の編集版は新しいリビジョンとして確定し、作業履歴に記録される" =>
+            {
+                let d = daemon.as_ref().context("daemon not initialized")?;
+                let outcome = accept_outcome.as_ref().context("accept outcome missing")?;
+                ensure!(
+                    outcome.committed_revision.number == RevisionNumber(2)
+                        && d.session.revision().number == RevisionNumber(2),
+                    "expected committed revision 2"
+                );
+                ensure!(
+                    d.session.history().can_undo(),
+                    "accepted ripple edit must be recorded in EditHistory"
+                );
+            }
+            "確定済みの履歴にクリップ追加と独立した字幕変更およびクリップに依存する後続変更がある" =>
+            {
+                let (dir, mut d) = create_media_daemon_session_with(
+                    false,
+                    false,
+                    DataDisclosurePolicy::default(),
+                    |project| {
+                        project.captions.push(Caption {
+                            id: SUBTITLE_ID.into(),
+                            start_us: 2_500_000,
+                            end_us: 3_500_000,
+                            speaker: "話者A".into(),
+                            text: "初期字幕".into(),
+                        });
+                    },
+                )?;
+
+                let commit_ops = |d: &mut LoadedDaemonSession,
+                                  summary: &str,
+                                  ops: Value|
+                 -> Result<String> {
+                    let rev = d.session.revision().number.0;
+                    let digest = d.session.revision().state_digest.0.clone();
+                    let p = parse_tool_json(&d.handle_mcp_tool_call(
+                        "propose_edits",
+                        &json!({
+                            "base_revision": rev,
+                            "expected_digests": { "timeline": digest },
+                            "summary": summary,
+                            "operations": ops
+                        }),
+                    ))?;
+                    let pid = ProposalId(p["proposal_id"].as_str().unwrap().to_owned());
+                    let v = parse_tool_json(&d.handle_mcp_tool_call(
+                        "verify_proposal",
+                        &json!({ "proposal_id": pid.0, "checks": [{ "kind": "subtitle_overlap_and_layout" }] }),
+                    ))?;
+                    let ev = v["evidence_id"].as_str().unwrap().to_owned();
+                    let s = d.handle_mcp_tool_call(
+                        "submit_proposal_for_review",
+                        &json!({ "proposal_id": pid.0, "evidence_id": ev, "review_note": summary }),
+                    );
+                    ensure!(!s.is_error, "submit failed: {:?}", s.content);
+                    let _ = HumanReviewController::new(&mut d.session).accept_proposal(&pid)?;
+                    Ok(d.session
+                        .history()
+                        .entries()
+                        .last()
+                        .context("history entry missing")?
+                        .id
+                        .clone())
+                };
+
+                let entry_add = commit_ops(
+                    &mut d,
+                    "クリップ clip_a を追加",
+                    json!([{ "op": "clip.add", "clip_id": "clip_a", "source_start_us": 0, "source_end_us": 2 * SECOND, "timeline_start_us": 0 }]),
+                )?;
+                let entry_trim = commit_ops(
+                    &mut d,
+                    "クリップ clip_a を短縮",
+                    json!([{ "op": "clip.trim", "clip_id": "clip_a", "source_start_us": 0, "source_end_us": 1_500_000 }]),
+                )?;
+                let _entry_sub = commit_ops(
+                    &mut d,
+                    "独立した字幕修正",
+                    json!([{ "op": "subtitle.update", "subtitle_id": SUBTITLE_ID, "text": "独立して保持される字幕" }]),
+                )?;
+
+                rollback_entry_add_id = Some(entry_add);
+                rollback_entry_trim_id = Some(entry_trim);
+                _temp_dir = Some(dir);
+                daemon = Some(d);
+            }
+            "外部 AI エージェントが依存関係のある変更を cascade_with_confirmation で差し戻し照会する" =>
+            {
+                let d = daemon.as_mut().context("daemon not initialized")?;
+                let target_id = rollback_entry_add_id
+                    .as_ref()
+                    .context("rollback target missing")?;
+                let rev = d.session.revision().number.0;
+                let out = d.handle_mcp_tool_call(
+                    "propose_rollback",
+                    &json!({
+                        "base_revision": rev,
+                        "target_history_entry_id": target_id,
+                        "dependency_policy": "cascade_with_confirmation"
+                    }),
+                );
+                ensure!(!out.is_error, "propose_rollback failed: {:?}", out.content);
+                last_rollback_json = Some(parse_tool_json(&out)?);
+            }
+            "影響を受ける後続変更の一覧と明示確認が必要な旨が返される" =>
+            {
+                let rb = last_rollback_json
+                    .as_ref()
+                    .context("rollback response missing")?;
+                let trim_id = rollback_entry_trim_id
+                    .as_ref()
+                    .context("trim entry id missing")?;
+                ensure!(
+                    rb["requires_explicit_confirmation"] == true,
+                    "expected requires_explicit_confirmation=true, got {rb}"
+                );
+                let descendants = rb["impacted_descendants"]
+                    .as_array()
+                    .context("impacted_descendants missing")?;
+                ensure!(
+                    descendants
+                        .iter()
+                        .any(|d| d["history_entry_id"] == trim_id.as_str()),
+                    "expected impacted_descendants to include {trim_id}, got {rb}"
+                );
+            }
+            "外部 AI エージェントが独立した変更のみ後続にある変更を preserve_independent で差し戻し提案し、検証後に人間用承認経路で承認する" =>
+            {
+                let d = daemon.as_mut().context("daemon not initialized")?;
+                let trim_id = rollback_entry_trim_id
+                    .as_ref()
+                    .context("trim entry id missing")?;
+                let rev = d.session.revision().number.0;
+                let out = d.handle_mcp_tool_call(
+                    "propose_rollback",
+                    &json!({
+                        "base_revision": rev,
+                        "target_history_entry_id": trim_id,
+                        "dependency_policy": "preserve_independent"
+                    }),
+                );
+                ensure!(
+                    !out.is_error,
+                    "preserve_independent rollback failed: {:?}",
+                    out.content
+                );
+                let rb = parse_tool_json(&out)?;
+                let pid = ProposalId(
+                    rb["proposal_id"]
+                        .as_str()
+                        .context("rollback proposal_id missing")?
+                        .to_owned(),
+                );
+                let ver = parse_tool_json(&d.handle_mcp_tool_call(
+                    "verify_proposal",
+                    &json!({ "proposal_id": pid.0, "checks": [{ "kind": "subtitle_overlap_and_layout" }] }),
+                ))?;
+                ensure!(
+                    ver["overall_status"] == "pass",
+                    "rollback verify failed: {ver}"
+                );
+                let ev = ver["evidence_id"].as_str().unwrap().to_owned();
+                let sub = d.handle_mcp_tool_call(
+                    "submit_proposal_for_review",
+                    &json!({ "proposal_id": pid.0, "evidence_id": ev, "review_note": "選択的差し戻し" }),
+                );
+                ensure!(!sub.is_error, "rollback submit failed: {:?}", sub.content);
+                accept_outcome =
+                    Some(HumanReviewController::new(&mut d.session).accept_proposal(&pid)?);
+            }
+            "対象変更だけが打ち消され、独立した後続変更は保持されたまま元の変更 ID に紐づく新しい履歴として記録される" =>
+            {
+                let d = daemon.as_ref().context("daemon not initialized")?;
+                let trim_id = rollback_entry_trim_id
+                    .as_ref()
+                    .context("trim entry id missing")?;
+                let clip_a = d
+                    .session
+                    .project()
+                    .video_clips
+                    .iter()
+                    .find(|c| c.id == "clip_a")
+                    .context("clip_a missing")?;
+                ensure!(
+                    clip_a.source_end_us == 2 * SECOND,
+                    "clip_a trim should be rolled back to 2.0s, got {}",
+                    clip_a.source_end_us
+                );
+                let cap = d
+                    .session
+                    .project()
+                    .captions
+                    .iter()
+                    .find(|c| c.id == SUBTITLE_ID)
+                    .context("independent subtitle missing")?;
+                ensure!(
+                    cap.text == "独立して保持される字幕",
+                    "independent subtitle edit must be preserved, got {}",
+                    cap.text
+                );
+                let latest = d
+                    .session
+                    .history()
+                    .entries()
+                    .last()
+                    .context("latest history entry missing")?;
+                ensure!(
+                    latest.rollback_of.as_deref() == Some(trim_id.as_str()),
+                    "rollback history entry must link rollback_of={trim_id}, got {:?}",
+                    latest.rollback_of
+                );
+            }
+            "話者音声トラックと人手で編集済みの字幕があるプロジェクトがある" =>
+            {
+                let (dir, d) = create_media_daemon_session_with(
+                    false,
+                    false,
+                    DataDisclosurePolicy::default(),
+                    |project| {
+                        project.captions.push(Caption {
+                            id: "sub_human_edited".into(),
+                            start_us: 100_000,
+                            end_us: 1_000_000,
+                            speaker: "track_voice_a".into(),
+                            text: "人手で編集済みの字幕".into(),
+                        });
+                        project.edited_caption_ids.insert("sub_human_edited".into());
+                    },
+                )?;
+                let engine = compile_bdd_mock_whisper(dir.path())?;
+                let model = dir.path().join("mock_model.bin");
+                fs::write(&model, b"mock-whisper-model")?;
+                mock_whisper_bin = Some(engine);
+                mock_whisper_model = Some(model);
+                _temp_dir = Some(dir);
+                daemon = Some(d);
+            }
+            "外部 AI エージェントが overlap_policy を ask にしてローカル文字起こしジョブを実行する" =>
+            {
+                let d = daemon.as_mut().context("daemon not initialized")?;
+                let engine = mock_whisper_bin.as_ref().context("mock whisper missing")?;
+                let model = mock_whisper_model.as_ref().context("mock model missing")?;
+                let out = d.handle_mcp_tool_call(
+                    "run_local_media_job",
+                    &json!({
+                        "base_revision": 1,
+                        "job_kind": "transcribe",
+                        "target_track_id": "track_voice_a",
+                        "range_us": [0, 3 * SECOND],
+                        "overlap_policy": "ask",
+                        "engine_path": engine.to_str().unwrap(),
+                        "model_path": model.to_str().unwrap()
+                    }),
+                );
+                ensure!(!out.is_error, "transcribe ask failed: {:?}", out.content);
+                last_transcribe_json = Some(parse_tool_json(&out)?);
+            }
+            "編集済み字幕を上書きせず needs_conflict_resolution と衝突字幕一覧が返される" =>
+            {
+                let res = last_transcribe_json
+                    .as_ref()
+                    .context("transcribe ask response missing")?;
+                ensure!(
+                    res["status"] == "needs_conflict_resolution",
+                    "expected needs_conflict_resolution, got {res}"
+                );
+                ensure!(
+                    res["host"] == "local-pc",
+                    "expected local-pc host, got {res}"
+                );
+                let conflicts = res["conflicting_subtitles"]
+                    .as_array()
+                    .context("conflicting_subtitles missing")?;
+                ensure!(
+                    conflicts
+                        .iter()
+                        .any(|c| c["subtitle_id"] == "sub_human_edited"),
+                    "expected sub_human_edited in conflicts, got {res}"
+                );
+            }
+            "外部 AI エージェントが overlap_policy を keep_edited_subtitles にして再実行し、音声分離ジョブも呼び出す" =>
+            {
+                let d = daemon.as_mut().context("daemon not initialized")?;
+                let engine = mock_whisper_bin.as_ref().context("mock whisper missing")?;
+                let model = mock_whisper_model.as_ref().context("mock model missing")?;
+                let out = d.handle_mcp_tool_call(
+                    "run_local_media_job",
+                    &json!({
+                        "base_revision": 1,
+                        "job_kind": "transcribe",
+                        "target_track_id": "track_voice_a",
+                        "range_us": [0, 3 * SECOND],
+                        "overlap_policy": "keep_edited_subtitles",
+                        "engine_path": engine.to_str().unwrap(),
+                        "model_path": model.to_str().unwrap()
+                    }),
+                );
+                ensure!(!out.is_error, "transcribe keep failed: {:?}", out.content);
+                last_transcribe_json = Some(parse_tool_json(&out)?);
+                last_separate_out = Some(d.handle_mcp_tool_call(
+                    "run_local_media_job",
+                    &json!({ "base_revision": 1, "job_kind": "separate_audio" }),
+                ));
+            }
+            "ローカル PC 内で文字起こし結果が生成されて編集済み字幕は保持され、音声分離は UNSUPPORTED の構造化エラーで拒否される" =>
+            {
+                let res = last_transcribe_json
+                    .as_ref()
+                    .context("transcribe keep response missing")?;
+                ensure!(
+                    res["status"] == "succeeded",
+                    "expected succeeded, got {res}"
+                );
+                ensure!(
+                    res["host"] == "local-pc",
+                    "expected local-pc host, got {res}"
+                );
+                let utts = res["generated_utterances"]
+                    .as_array()
+                    .context("generated_utterances missing")?;
+                ensure!(
+                    utts.len() == 1 && utts[0]["text"] == "後半の自動文字起こし",
+                    "overlapping utterance should be filtered while keeping non-overlapping utterance, got {utts:?}"
+                );
+                let d = daemon.as_ref().context("daemon not initialized")?;
+                ensure!(
+                    d.session.project().captions[0].text == "人手で編集済みの字幕",
+                    "edited subtitle must remain intact"
+                );
+                let sep = last_separate_out
+                    .as_ref()
+                    .context("separate_audio output missing")?;
+                ensure!(sep.is_error, "separate_audio must fail with UNSUPPORTED");
+                let sep_json = parse_tool_json(sep)?;
+                ensure!(
+                    sep_json["error"]["code"] == "UNSUPPORTED",
+                    "expected UNSUPPORTED code for separate_audio, got {sep_json}"
+                );
+            }
+            "確定済みの編集版 1 と未確定の編集提案があるプロジェクトがある" =>
+            {
+                let (dir, mut d) = create_media_daemon_session_with(
+                    false,
+                    false,
+                    DataDisclosurePolicy::default(),
+                    |project| {
+                        project.captions.push(Caption {
+                            id: "sub_exp".into(),
+                            start_us: 200_000,
+                            end_us: 1_500_000,
+                            speaker: "話者A".into(),
+                            text: "書き出し字幕".into(),
+                        });
+                    },
+                )?;
+                let digest = d.session.revision().state_digest.0.clone();
+                let prop_out = d.handle_mcp_tool_call(
+                    "propose_edits",
+                    &json!({
+                        "base_revision": 1,
+                        "expected_digests": { "timeline": digest },
+                        "summary": "未確定の字幕変更",
+                        "operations": [
+                            { "op": "subtitle.update", "subtitle_id": "sub_exp", "text": "未確定テキスト" }
+                        ]
+                    }),
+                );
+                ensure!(
+                    !prop_out.is_error,
+                    "propose_edits failed: {:?}",
+                    prop_out.content
+                );
+                let prop = parse_tool_json(&prop_out)?;
+                proposal_id = Some(ProposalId(prop["proposal_id"].as_str().unwrap().to_owned()));
+                export_mp4_path = Some(dir.path().join("bdd_export.mp4"));
+                _temp_dir = Some(dir);
+                daemon = Some(d);
+            }
+            "外部 AI エージェントが未確定の編集提案を対象に書き出しを依頼する" =>
+            {
+                let d = daemon.as_mut().context("daemon not initialized")?;
+                let pid = proposal_id.as_ref().context("proposal_id missing")?;
+                let out_path = export_mp4_path.as_ref().context("export path missing")?;
+                last_tool_output = Some(d.handle_mcp_tool_call(
+                    "request_export",
+                    &json!({
+                        "target": { "kind": "proposal", "proposal_id": pid.0 },
+                        "committed_revision": 1,
+                        "output_path": out_path.to_str().unwrap()
+                    }),
+                ));
+            }
+            "確定済み編集版のみ許可される旨の検証エラーで拒否される" => {
+                let out = last_tool_output
+                    .as_ref()
+                    .context("request_export proposal output missing")?;
+                ensure!(out.is_error, "request_export on proposal must be rejected");
+                let err_json = parse_tool_json(out)?;
+                ensure!(
+                    err_json["error"]["code"] == "VALIDATION_FAILED",
+                    "expected VALIDATION_FAILED, got {err_json}"
+                );
+            }
+            "外部 AI エージェントが確定済みの編集版 1 を confirm_before_export で書き出し依頼する" =>
+            {
+                let d = daemon.as_mut().context("daemon not initialized")?;
+                let out_path = export_mp4_path.as_ref().context("export path missing")?;
+                let out = d.handle_mcp_tool_call(
+                    "request_export",
+                    &json!({
+                        "committed_revision": 1,
+                        "output_path": out_path.to_str().unwrap(),
+                        "preset": "standard",
+                        "aspect_ratio": "16:9",
+                        "burn_subtitles": true,
+                        "approval_mode": "confirm_before_export"
+                    }),
+                );
+                ensure!(
+                    !out.is_error,
+                    "request_export committed failed: {:?}",
+                    out.content
+                );
+                last_tool_output = Some(out);
+            }
+            "書き出しジョブは pending_user_approval で待機し、承認前は MP4 ファイルが生成されない" =>
+            {
+                let out = last_tool_output
+                    .as_ref()
+                    .context("request_export output missing")?;
+                let req = parse_tool_json(out)?;
+                ensure!(
+                    req["status"] == "pending_user_approval",
+                    "expected pending_user_approval, got {req}"
+                );
+                ensure!(req["locked_revision"] == 1, "expected locked_revision=1");
+                let out_path = export_mp4_path.as_ref().context("export path missing")?;
+                ensure!(
+                    !out_path.exists(),
+                    "MP4 must not exist before human approval"
+                );
+                export_job_id = Some(
+                    req["export_job_id"]
+                        .as_str()
+                        .context("export_job_id missing")?
+                        .to_owned(),
+                );
+            }
+            "制作者が人間用承認経路からその書き出しジョブを承認して実行する" =>
+            {
+                let d = daemon.as_mut().context("daemon not initialized")?;
+                let job_id = export_job_id.as_ref().context("export_job_id missing")?;
+                let mut human = HumanReviewController::new(&mut d.session);
+                let finished = human.approve_export_job(&ExportJobId(job_id.clone()), None)?;
+                finished_export_status = Some(finished.status);
+            }
+            "確定済みの編集版 1 に固定された字幕焼き込み MP4 が生成され、ジョブが succeeded になる" =>
+            {
+                ensure!(
+                    finished_export_status == Some(ExportJobStatus::Succeeded),
+                    "expected Succeeded export status, got {:?}",
+                    finished_export_status
+                );
+                let out_path = export_mp4_path.as_ref().context("export path missing")?;
+                ensure!(out_path.is_file(), "exported MP4 file missing");
+                let probed = meditord::media::probe_video_info(out_path)?;
+                ensure!(
+                    probed.width > 0 && probed.height > 0 && probed.duration_us > 0,
+                    "invalid exported MP4: {probed:?}"
                 );
             }
             _ => bail!(
