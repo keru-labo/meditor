@@ -1,5 +1,5 @@
 use anyhow::Result;
-use meditor_playback::{
+use meditor_core::{
     history::Edit,
     project::{Caption, ClipRange, Project, SECOND},
 };

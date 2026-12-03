@@ -16,23 +16,13 @@
 
 同じ Windows PC での再現方法は [性能計測](performance.md) を参照。Rust のテストと検証ツールの適用範囲は [Rust の検証ツール評価](rust-verification.md) を参照。
 
-## PR で Windows の画面を確認する
+## CI での検証
 
-Windows CI は、編集画面、字幕スタイルを適用したプレビュー、字幕スタイル設定、AI 編集、MP4 書き出し設定の5画面を撮影して検査する。Undo / Redo の操作と判定理由を確認するには、PR コメントの「BDDレポートを開く」を使う。 [PR の画面レポート](features/edit-history.md#pr-の画面レポート)
-
-Windows ジョブは MSVC と SHA-256 で検証した FFmpeg 共有 SDK で Rust 版をビルドし、受入テストと GUI のスモークテストを実行する。GUI は元動画を再生し、プロキシの最新シークを採用し、音声付きで元動画に戻れたところで画面を順番に切り替えて PNG に保存する。AI 編集画面の入力は表示用で、Codex には送信しない。
-
-同じ画面をローカルで撮る場合は、合成プロジェクトと保存先ディレクトリを指定する。
-
-```powershell
-$env:SDL_AUDIODRIVER = 'dummy'
-cargo run --manifest-path rust/Cargo.toml --locked --release --bin meditor-fixture -- artifacts/fixture
-cargo run --manifest-path rust/Cargo.toml --locked --release --bin meditor -- --feature-screenshots artifacts/fixture/fixture.json artifacts/screenshots
-```
+Windows・Linux ともに `cargo test --manifest-path rust/Cargo.toml --locked --release` でコアの受入テスト、BDD（`history_bdd` / `mcp_bdd`）、デーモン・MCP・チェック用 UI の統合テスト、およびヘッドレスの `meditor-ui --smoke-test` を実行する。旧全部入りエディタの画面キャプチャ経路（`meditor-fixture` / `--feature-screenshots` / `--history-bdd-report`）は Phase 4 で廃止した。
 
 ## Rust のシーク制御
 
-以下は [Rust の受入テスト](../rust/tests/seek_acceptance.rs) で確認する。
+以下は [Rust の受入テスト](../rust/crates/meditor-core/tests/seek_acceptance.rs) で確認する。
 
 | 前提 | 操作 | 期待結果 |
 | --- | --- | --- |

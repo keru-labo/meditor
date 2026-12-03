@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use gherkin::{Feature, GherkinEnv, Scenario, Step, StepType};
-use meditor_playback::{
+use meditor_core::{
     history::{Edit, EditHistory, EditTarget},
     project::Project,
 };
@@ -40,7 +40,7 @@ fn history_bdd_detects_redo_regression() -> Result<()> {
 }
 
 fn run_feature(expect_regression: bool) -> Result<()> {
-    let source = include_str!("../../docs/features/edit-history.feature");
+    let source = include_str!("../../../../docs/features/edit-history.feature");
     let feature = Feature::parse(source, GherkinEnv::default()).context(FEATURE)?;
     let placeholder = Regex::new(r"<[^\s<>]+>")?;
     let mut planned = BTreeMap::new();

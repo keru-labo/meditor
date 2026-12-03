@@ -101,7 +101,7 @@ class CatalogTests(unittest.TestCase):
             "10 clips", "I select mp4 for clips", "<unknown> stays literal",
         ])
 
-    def test_binds_the_ui_cases_to_their_features(self):
+    def test_collects_all_repository_features(self):
         with tempfile.TemporaryDirectory() as temporary:
             staging = Path(temporary)
             catalog.collect_feature_sources(staging)
@@ -111,9 +111,8 @@ class CatalogTests(unittest.TestCase):
 
         self.assertEqual({feature["uri"] for feature in features},
                          {file.relative_to(staging).as_posix() for file in files})
-        bound = [(feature["uri"], scenario["evidence_id"])
-                 for feature in features for scenario in feature["scenarios"] if scenario["evidence_id"]]
-        self.assertCountEqual(bound, [(uri, tag) for tag, uri in catalog.EVIDENCE_FEATURES.items()])
+        self.assertIn("docs/features/mcp-editing.feature", {feature["uri"] for feature in features})
+        self.assertNotIn("docs/features/ai-clip-editing.feature", {feature["uri"] for feature in features})
 
     def test_rejects_unsafe_zip_paths_symlinks_and_duplicate_entries(self):
         link = ZipInfo("docs/features/link.feature")
@@ -167,11 +166,6 @@ class CatalogTests(unittest.TestCase):
         )
         with make_archive(("docs/features/large.feature", source)) as archive:
             with self.assertRaisesRegex(ValueError, "Expanded Gherkin arguments are too large"):
-                catalog.read_catalog(archive)
-
-    def test_rejects_evidence_tag_outside_its_ui_feature(self):
-        with make_archive(("docs/features/export.feature", FEATURE.replace("@planned", "@ui-redo-after-edit"))) as archive:
-            with self.assertRaisesRegex(ValueError, "invalid UI evidence tag"):
                 catalog.read_catalog(archive)
 
     def test_rejects_examples_without_runnable_rows(self):

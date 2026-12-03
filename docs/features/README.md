@@ -22,7 +22,6 @@ meditor は、任意の外部 AI エージェントが MCP 経由で観測値を
 | 映像クリップ・タイムライン | [機能定義](video-timeline.md) | [シナリオ](video-timeline.feature) |
 | 音声トラック・ミックス編集 | [機能定義](audio-editing.md) | [シナリオ](audio-editing.feature) |
 | MCP による知覚・編集提案・注釈・確認 | [機能定義](mcp-editing.md) | [シナリオ](mcp-editing.feature) |
-| 単一クリップの切り出しと修正（旧 GUI 証跡維持用・Phase 4 で廃止予定。新体験の正は MCP 編集） | [詳細定義](ai-clip-editing.md) | [シナリオ](ai-clip-editing.feature) |
 | FFmpeg 設定・ノード編集 | [機能定義](ffmpeg-controls.md) | [シナリオ](ffmpeg-controls.feature) |
 | チャット履歴・作業履歴 | [機能定義](edit-history.md) | [シナリオ](edit-history.feature) |
 | 映像キャンバス・動画の書き出し | [機能定義](video-export.md) | [シナリオ](video-export.feature) |
