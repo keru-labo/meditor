@@ -73,6 +73,7 @@ pub trait DaemonTransport {
 
 #[derive(Clone, Debug)]
 pub struct UnixDaemonTransport {
+    #[cfg_attr(not(unix), allow(dead_code))]
     socket_path: PathBuf,
 }
 
