@@ -4,7 +4,6 @@ mod export;
 mod history_report;
 
 mod audio;
-mod caption_overlay;
 mod editor_dialogs;
 mod video;
 
@@ -15,6 +14,7 @@ use audio::AudioMixer;
 use chat::{ChatSelection, SelectionInput};
 use meditor_playback::{
     SeekController, SeekMode, VideoSource,
+    caption_overlay::CaptionOverlay,
     history::{Edit, EditHistory, EditTarget},
     project::{ClipRange, Project, SECOND, Track, import_srt, parse_seconds},
     subtitle_style::SubtitleStyle,
@@ -116,7 +116,7 @@ struct Editor {
     captions: Rc<VecModel<CaptionRow>>,
     transcription: Option<TranscriptionJob>,
     selected: Option<usize>,
-    caption_overlay: caption_overlay::CaptionOverlay,
+    caption_overlay: CaptionOverlay,
     seek: SeekController,
     position: i64,
     resume_pending: bool,

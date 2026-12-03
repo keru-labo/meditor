@@ -1,0 +1,14 @@
+[package]
+name = "meditor-core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "=1.0.105"
+hound = "=3.5.1"
+pathdiff = "=0.2.3"
+regex = "=1.13.2"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = { version = "=1.0.154", features = ["raw_value"] }
+tempfile = "=3.27.0"

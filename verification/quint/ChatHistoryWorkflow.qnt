@@ -356,62 +356,6 @@ module ChatHistoryWorkflow {
   val canUndo = undoAvailable(state.session)
   val canRedo = redoAvailable(state.session)
 
-  // BDD: chat-editing.feature:4 [13]
-  run bossCutTest = init.then(seedBoss)
-    .expect(view.clips == [Boss])
-    .then(manualCaption(Boss))
-    .expect(view.clips == [Boss] and view.correctedBoss)
-
-  // BDD: chat-editing.feature:4 [14]
-  run highlightsTest = init.then(seedHighlights)
-    .expect(view.clips == [Boss, Highlight])
-    .then(manualCaption(Highlight))
-    .expect(view.clips == [Boss, Highlight] and view.correctedHighlight)
-
-  // BDD: chat-editing.feature:4 [15]
-  run trimWaitingTest = init.then(submit(TrimWaiting)).then(reply(Normal))
-    .expect(view.clips == [Boss, Highlight] and view.visibleCaptions == [Boss, Highlight])
-    .then(manualCaption(Boss))
-    .expect(view.correctedBoss and view.visibleCaptions == [Boss, Highlight])
-
-  // BDD: chat-editing.feature:17
-  run continueChatTest = init.then(seedHighlights).then(submit(ReorderAndRaise)).then(reply(Normal))
-    .expect(view.clips == [Highlight, Boss] and view.gain == Raised
-      and listMap(state.session.conversation, turn => turn.prompt) == [Highlights, ReorderAndRaise])
-    .then(manualCaption(Highlight))
-    .expect(view.clips == [Highlight, Boss] and view.gain == Raised and view.correctedHighlight)
-
-  // BDD: chat-editing.feature:24 [31]
-  run colorTextTest = init.then(submit(TrimWaiting)).then(reply(Normal))
-    .then(submit(YellowText)).then(reply(Normal))
-    .expect(view.textColor == "yellow" and view.visibleCaptions == [Boss, Highlight] and view.gain == Normal)
-
-  // BDD: chat-editing.feature:24 [32]
-  run zoomTest = init.then(submit(TrimWaiting)).then(reply(Normal))
-    .then(submit(ZoomScene)).then(reply(Normal))
-    .expect(view.zoomAt == [Boss] and view.clips == [Boss, Highlight])
-
-  // BDD: chat-editing.feature:24 [33]
-  run insertSoundTest = init.then(submit(TrimWaiting)).then(reply(Normal))
-    .then(submit(InsertSound)).then(reply(Normal))
-    .expect(view.soundAt == 1 and view.clips == [Boss, Highlight])
-
-  // BDD: chat-editing.feature:24 [34]
-  run portraitTest = init.then(submit(TrimWaiting)).then(reply(Normal))
-    .then(submit(Portrait)).then(reply(Normal))
-    .expect(view.aspect == "9:16" and view.clips == [Boss, Highlight])
-
-  // BDD: chat-editing.feature:36
-  run lateReplyTest = init.then(submit(Highlights)).then(cancel).then(manualCaption(Highlight))
-    .then(reply(Normal))
-    .expect(view.clips == [] and view.correctedHighlight and state.outcome == Discarded)
-
-  // BDD: chat-editing.feature:43
-  run atomicFailureTest = init.then(seedHighlights).then(submit(CutAndGain)).then(reply(InvalidGain))
-    .expect(view.clips == [Boss, Highlight] and view.gain == Normal
-      and state.session.audit.length() == 1
-      and lastEntry(state.session.conversation).outcome == InvalidVolume)
-
   // BDD: edit-history.feature:5
   run restoreConversationTest = init.then(seedHighlights).then(manualCaption(Highlight))
     .then(save).then(manualCaption(Highlight)).then(reopen)

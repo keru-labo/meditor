@@ -140,7 +140,7 @@ jobs:
           mutation=$(mktemp -d "$RUNNER_TEMP/history-mutation.XXXXXX")
           trap 'rm -rf "$mutation"' EXIT
           tar --exclude=rust/target -cf - rust docs/features | tar -xf - -C "$mutation"
-          history="$mutation/rust/src/history.rs"
+          history="$mutation/rust/crates/meditor-core/src/history.rs"
           if [ "$(grep -Fxc '            self.redo.clear();' "$history")" -ne 1 ]; then
             echo "::error::Could not locate one redo-clearing statement"
             exit 1

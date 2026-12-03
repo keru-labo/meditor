@@ -2726,6 +2726,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "meditor-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hound",
+ "pathdiff",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "meditor-playback"
 version = "0.1.0"
 dependencies = [
@@ -2734,6 +2747,7 @@ dependencies = [
  "gherkin",
  "hound",
  "image",
+ "meditor-core",
  "pathdiff",
  "proptest",
  "regex",

@@ -1,0 +1,395 @@
+//! Human-only review and direct-edit API for the check UI.
+//!
+//! Kept separate from [`crate::proposal`] so an MCP server importing only
+//! [`crate::proposal::McpProposalService`] cannot expose proposal acceptance.
+
+use crate::{
+    history::{Edit, EditTarget},
+    proposal::{
+        Annotation, AnnotationId, AnnotationStatus, AnnotationTarget, EditingSession, Proposal,
+        ProposalError, ProposalId, ProposalStatus, Revision, VerificationStatus,
+        apply_edits_via_history,
+    },
+};
+use anyhow::Result;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcceptOutcome {
+    pub proposal_id: ProposalId,
+    pub committed_revision: Revision,
+    pub applied_targets: Vec<EditTarget>,
+    pub resolved_annotations: Vec<AnnotationId>,
+}
+
+pub struct HumanReviewController<'a> {
+    session: &'a mut EditingSession,
+}
+
+impl<'a> HumanReviewController<'a> {
+    pub fn new(session: &'a mut EditingSession) -> Self {
+        Self { session }
+    }
+
+    /// Marks the proposal [`ProposalStatus::Superseded`] if freshness check fails.
+    pub fn accept_proposal(&mut self, id: &ProposalId) -> Result<AcceptOutcome, ProposalError> {
+        let (status, base_revision, expected_digests, operations, annotation_ids, verified) = {
+            let proposal = self
+                .session
+                .proposal(id)
+                .ok_or_else(|| ProposalError::ProposalNotFound(id.clone()))?;
+            let verified = proposal.evidence.as_ref().is_some_and(|evidence| {
+                evidence.proposal_version == proposal.version
+                    && evidence.overall_status != VerificationStatus::Fail
+            });
+            (
+                proposal.status,
+                proposal.base_revision,
+                proposal.expected_digests.clone(),
+                proposal.operations.clone(),
+                proposal.annotation_ids.clone(),
+                verified,
+            )
+        };
+
+        if status != ProposalStatus::PendingReview {
+            return Err(ProposalError::InvalidTransition {
+                proposal_id: id.clone(),
+                from: status,
+                action: "accept_proposal",
+            });
+        }
+        if !verified {
+            return Err(ProposalError::VerificationRequired {
+                proposal_id: id.clone(),
+            });
+        }
+
+        if let Err(stale) = self
+            .session
+            .check_freshness(base_revision, &expected_digests)
+        {
+            if let Ok(proposal) = self.session.proposal_mut(id) {
+                proposal.status = ProposalStatus::Superseded;
+            }
+            return Err(stale);
+        }
+
+        let applied_targets = apply_edits_via_history(
+            &mut self.session.project,
+            self.session.duration_us,
+            &mut self.session.history,
+            &operations,
+        )?;
+        let committed_revision = self.session.bump_revision();
+
+        for proposal in &mut self.session.proposals {
+            if proposal.id == *id {
+                proposal.status = ProposalStatus::Accepted;
+                proposal.committed_revision = Some(committed_revision.number);
+            } else if proposal.status.is_open() {
+                proposal.status = ProposalStatus::Superseded;
+            }
+        }
+
+        let mut resolved_annotations = Vec::new();
+        for annotation in &mut self.session.annotations {
+            if annotation_ids.contains(&annotation.id)
+                && annotation.status == AnnotationStatus::Open
+            {
+                annotation.status = AnnotationStatus::Resolved;
+                resolved_annotations.push(annotation.id.clone());
+            }
+        }
+
+        Ok(AcceptOutcome {
+            proposal_id: id.clone(),
+            committed_revision,
+            applied_targets,
+            resolved_annotations,
+        })
+    }
+
+    pub fn reject_proposal(
+        &mut self,
+        id: &ProposalId,
+        reason: impl Into<String>,
+    ) -> Result<&Proposal, ProposalError> {
+        let proposal = self.session.proposal_mut(id)?;
+        if proposal.status != ProposalStatus::PendingReview {
+            return Err(ProposalError::InvalidTransition {
+                proposal_id: id.clone(),
+                from: proposal.status,
+                action: "reject_proposal",
+            });
+        }
+        proposal.status = ProposalStatus::Rejected;
+        proposal.reject_reason = Some(reason.into());
+        Ok(proposal)
+    }
+
+    pub fn add_annotation(
+        &mut self,
+        target: AnnotationTarget,
+        comment: impl Into<String>,
+        attached_context: serde_json::Value,
+    ) -> &Annotation {
+        let id = self.session.allocate_annotation_id();
+        let base_revision = self.session.revision.number;
+        self.session.annotations.push(Annotation {
+            id,
+            base_revision,
+            target,
+            comment: comment.into(),
+            attached_context,
+            status: AnnotationStatus::Open,
+        });
+        self.session
+            .annotations
+            .last()
+            .expect("just pushed annotation")
+    }
+
+    pub fn apply_direct_edit(
+        &mut self,
+        edit: Edit,
+    ) -> Result<Option<(Revision, EditTarget)>, ProposalError> {
+        let applied = self
+            .session
+            .history
+            .apply(&mut self.session.project, self.session.duration_us, edit)
+            .map_err(|error| ProposalError::ValidationFailed {
+                operation_index: 0,
+                reason: error.to_string(),
+            })?;
+        Ok(applied.map(|target| (self.session.bump_revision(), target)))
+    }
+
+    pub fn undo(&mut self) -> Result<Option<(Revision, EditTarget)>> {
+        let target = self
+            .session
+            .history
+            .undo(&mut self.session.project, self.session.duration_us)?;
+        Ok(target.map(|target| (self.session.bump_revision(), target)))
+    }
+
+    pub fn redo(&mut self) -> Result<Option<(Revision, EditTarget)>> {
+        let target = self
+            .session
+            .history
+            .redo(&mut self.session.project, self.session.duration_us)?;
+        Ok(target.map(|target| (self.session.bump_revision(), target)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        project::{Caption, ClipRange, Project, SECOND},
+        proposal::{
+            McpProposalService, ProposeEditsRequest, RevisionNumber, VerificationCheckResult,
+        },
+    };
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    const DURATION: i64 = 60 * SECOND;
+
+    fn sample_session() -> EditingSession {
+        let mut project = Project::new("recording.mp4".into(), Vec::new()).unwrap();
+        project.captions.push(Caption {
+            id: "sub_104".into(),
+            start_us: 12_220_000,
+            end_us: 13_980_000,
+            speaker: "話者A".into(),
+            text: "ボス戦".into(),
+        });
+        EditingSession::new(project, DURATION)
+    }
+
+    #[test]
+    fn proposal_lifecycle_applies_via_edit_history_and_resolves_annotations() {
+        let mut session = sample_session();
+        let annotation_id = {
+            let mut ui = HumanReviewController::new(&mut session);
+            ui.add_annotation(
+                AnnotationTarget::Subtitle {
+                    subtitle_id: "sub_104".into(),
+                },
+                "文言を整えて",
+                json!({ "text": "ボス戦" }),
+            )
+            .id
+            .clone()
+        };
+
+        let proposal_id = {
+            let mut mcp = McpProposalService::new(&mut session);
+            let rev = mcp.current_revision().number;
+            let digests = mcp.expected_digests_for(&["sub_104"], &[]);
+            let proposal = mcp
+                .propose_edits(ProposeEditsRequest {
+                    base_revision: rev,
+                    expected_digests: digests,
+                    summary: "字幕文言の更新".into(),
+                    rationale: "注釈への対応".into(),
+                    annotation_ids: vec![annotation_id.clone()],
+                    operations: vec![Edit::Caption {
+                        row: 0,
+                        id: "sub_104".into(),
+                        speaker: "話者A".into(),
+                        text: "ボス戦開始".into(),
+                    }],
+                })
+                .unwrap();
+            assert_eq!(proposal.status, ProposalStatus::Draft);
+            let id = proposal.id.clone();
+            let ev_id = mcp
+                .record_verification(
+                    &id,
+                    VerificationStatus::Pass,
+                    vec![VerificationCheckResult {
+                        kind: "subtitle_check".into(),
+                        status: VerificationStatus::Pass,
+                        detail: "ok".into(),
+                        metrics: BTreeMap::new(),
+                    }],
+                    vec![12_220_000],
+                )
+                .unwrap()
+                .id
+                .clone();
+            let submitted = mcp
+                .submit_proposal_for_review(&id, &ev_id, "確認してください", vec![12_220_000])
+                .unwrap();
+            assert_eq!(submitted.status, ProposalStatus::PendingReview);
+            id
+        };
+
+        assert_eq!(session.revision().number, RevisionNumber(1));
+        assert_eq!(session.project().captions[0].text, "ボス戦");
+        assert!(!session.history().can_undo());
+
+        let outcome = HumanReviewController::new(&mut session)
+            .accept_proposal(&proposal_id)
+            .unwrap();
+        assert_eq!(outcome.committed_revision.number, RevisionNumber(2));
+        assert_eq!(outcome.applied_targets, vec![EditTarget::Caption(0)]);
+        assert_eq!(outcome.resolved_annotations, vec![annotation_id.clone()]);
+        assert_eq!(session.project().captions[0].text, "ボス戦開始");
+        assert!(session.history().can_undo());
+        assert_eq!(session.annotations()[0].status, AnnotationStatus::Resolved);
+
+        let undone = HumanReviewController::new(&mut session).undo().unwrap();
+        assert!(
+            matches!(undone, Some((rev, EditTarget::Caption(0))) if rev.number == RevisionNumber(3))
+        );
+        assert_eq!(session.project().captions[0].text, "ボス戦");
+    }
+
+    #[test]
+    fn atomic_validation_failure_does_not_mutate_project_or_history() {
+        let mut session = sample_session();
+        let mut mcp = McpProposalService::new(&mut session);
+        let rev = mcp.current_revision().number;
+        let digests = mcp.expected_digests_for(&["sub_104"], &[]);
+        let err = mcp
+            .propose_edits(ProposeEditsRequest {
+                base_revision: rev,
+                expected_digests: digests,
+                summary: "一部無効な束".into(),
+                rationale: "原子的失敗テスト".into(),
+                annotation_ids: Vec::new(),
+                operations: vec![
+                    Edit::Caption {
+                        row: 0,
+                        id: "sub_104".into(),
+                        speaker: "話者A".into(),
+                        text: "変更されないはず".into(),
+                    },
+                    Edit::Clip(Some(ClipRange {
+                        source_start_us: 10 * SECOND,
+                        source_end_us: 5 * SECOND,
+                    })),
+                ],
+            })
+            .unwrap_err();
+        assert_eq!(err.code(), "VALIDATION_FAILED");
+        assert!(matches!(
+            err,
+            ProposalError::ValidationFailed {
+                operation_index: 1,
+                ..
+            }
+        ));
+        assert_eq!(session.revision().number, RevisionNumber(1));
+        assert_eq!(session.project().captions[0].text, "ボス戦");
+        assert!(session.proposals().is_empty());
+        assert!(!session.history().can_undo());
+    }
+
+    #[test]
+    fn stale_proposal_is_rejected_with_stale_reference_and_marked_superseded() {
+        let mut session = sample_session();
+        let proposal_id = {
+            let mut mcp = McpProposalService::new(&mut session);
+            let rev = mcp.current_revision().number;
+            let digests = mcp.expected_digests_for(&["sub_104"], &[]);
+            let id = mcp
+                .propose_edits(ProposeEditsRequest {
+                    base_revision: rev,
+                    expected_digests: digests,
+                    summary: "字幕更新".into(),
+                    rationale: "提案".into(),
+                    annotation_ids: Vec::new(),
+                    operations: vec![Edit::Caption {
+                        row: 0,
+                        id: "sub_104".into(),
+                        speaker: "話者A".into(),
+                        text: "ボス戦開始".into(),
+                    }],
+                })
+                .unwrap()
+                .id
+                .clone();
+            let ev = mcp
+                .record_verification(&id, VerificationStatus::Pass, Vec::new(), Vec::new())
+                .unwrap()
+                .id
+                .clone();
+            mcp.submit_proposal_for_review(&id, &ev, "確認", Vec::new())
+                .unwrap();
+            id
+        };
+
+        let mut ui = HumanReviewController::new(&mut session);
+        let direct = ui
+            .apply_direct_edit(Edit::Caption {
+                row: 0,
+                id: "sub_104".into(),
+                speaker: "話者A".into(),
+                text: "ボス戦・前半".into(),
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(direct.0.number, RevisionNumber(2));
+
+        let err = ui.accept_proposal(&proposal_id).unwrap_err();
+        assert_eq!(err.code(), "STALE_REFERENCE");
+        assert_eq!(session.revision().number, RevisionNumber(2));
+        assert_eq!(session.project().captions[0].text, "ボス戦・前半");
+        assert_eq!(
+            session.proposal(&proposal_id).unwrap().status,
+            ProposalStatus::Superseded
+        );
+    }
+
+    #[test]
+    fn mcp_tool_list_never_exposes_accept() {
+        assert!(
+            !McpProposalService::exposed_tools()
+                .iter()
+                .any(|tool| tool.contains("accept"))
+        );
+    }
+}

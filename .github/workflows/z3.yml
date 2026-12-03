@@ -6,7 +6,7 @@ on:
       - '.github/workflows/z3.yml'
       - 'verification/z3/**'
       - 'rust/src/main.rs'
-      - 'rust/src/project.rs'
+      - 'rust/crates/meditor-core/src/project.rs'
       - 'rust/src/video.rs'
       - 'rust/ui/editor.slint'
   push:
@@ -15,7 +15,7 @@ on:
       - '.github/workflows/z3.yml'
       - 'verification/z3/**'
       - 'rust/src/main.rs'
-      - 'rust/src/project.rs'
+      - 'rust/crates/meditor-core/src/project.rs'
       - 'rust/src/video.rs'
       - 'rust/ui/editor.slint'
 

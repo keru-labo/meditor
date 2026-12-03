@@ -55,7 +55,7 @@ impl ClipRange {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Project {
     version: u32,
     pub video: PathBuf,

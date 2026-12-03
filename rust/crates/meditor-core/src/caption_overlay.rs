@@ -1,6 +1,6 @@
 //! Tracks subtitle intervals against the most recently presented video frame.
 
-use meditor_playback::project::Caption;
+use crate::project::Caption;
 
 #[derive(Default)]
 pub struct CaptionOverlay {

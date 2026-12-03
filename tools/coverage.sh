@@ -16,15 +16,15 @@ SDL_AUDIODRIVER=dummy xvfb-run -a timeout 55s \
     cargo llvm-cov run --locked --bin meditor --no-report -- --smoke-test "$fixture_dir/fixture.json"
 
 report_scope='(^|/)(tests/|bin/meditor-fixture\.rs$)'
-cargo llvm-cov report --ignore-filename-regex "$report_scope" \
+cargo llvm-cov report --workspace --ignore-filename-regex "$report_scope" \
     --json --summary-only --output-path "$report_dir/coverage.json"
-cargo llvm-cov report --ignore-filename-regex "$report_scope" \
+cargo llvm-cov report --workspace --ignore-filename-regex "$report_scope" \
     --lcov --output-path "$report_dir/lcov.info"
 
 line_counts=$(jq -ce '
     .data[0] as $coverage
-    | [$coverage.files[] | select(.filename | test("(^|/)src/(lib|project)\\.rs$")) | .summary.lines] as $core
-    | if ($core | length) != 2 then error("Coverage must include src/lib.rs and src/project.rs") else
+    | [$coverage.files[] | select(.filename | test("(^|/)crates/meditor-core/src/(lib|project)\\.rs$")) | .summary.lines] as $core
+    | if ($core | length) != 2 then error("Coverage must include crates/meditor-core/src/lib.rs and crates/meditor-core/src/project.rs") else
         {
             app: $coverage.totals.lines,
             core: {

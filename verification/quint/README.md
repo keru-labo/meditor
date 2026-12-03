@@ -11,17 +11,21 @@
 | [音声編集](AudioEditing.qnt) | 代表的なクリップの配置、音量、フェード、ミュート・ソロ、Undo |
 | [字幕編集](SubtitleWorkflow.qnt) | 代表的な字幕・スタイル・フォントの描画指示、履歴 |
 | [タイムライン](VideoTimeline.qnt) | 短い映像・音声・字幕の配置、編集、速度変更、合成順 |
-| [チャットと作業履歴](ChatHistoryWorkflow.qnt) | 代表的な複数クリップ、チャット編集と履歴、依存する編集の差し戻し。任意のイベント列の探索は7ステップに制限する |
+| [作業履歴](ChatHistoryWorkflow.qnt) | 代表的な複数クリップ、履歴と Undo / Redo、依存する編集の差し戻し。任意のイベント列の探索は7ステップに制限する |
 | [AI クリップ編集](AiClipWorkflow.qnt) | 1本の素材、代表的な発話・区間、応答の到着・失敗・中断、素材や字幕の差し替え |
-| [Codex 接続](CodexConnection.qnt) | 代表的な接続・認証・設定結果、テキスト送信とローカル処理の境界 |
+| [編集提案と承認ワークフロー](ProposalWorkflow.qnt) | MCP の知覚・提案・検証・レビュー提出、人間専用 UI からの承認／却下、参照鮮度不一致（`STALE_REFERENCE`）、原子的検証失敗（`VALIDATION_FAILED`）、データ開示境界（`POLICY_DENIED`）、ローカルメディア処理。任意のイベント列の探索は5ステップに制限する |
 | [FFmpeg 設定](FilterGraph.qnt) | 代表的な項目と型、少数の映像・音声ノードの分岐・合成 |
 | [動画書き出し](ExportWorkflow.qnt) | 代表的な出力設定とキャンバス、単一の実行中ジョブ、開始時点の編集内容 |
 
-モデルは発話認識、Codex の意味判断、FFmpeg の画素・音声出力を抽象化している。これらの実行結果は対応表から関連する実装テストや実機の確認手順を参照できる。
+### 廃止したモデル
+
+- `CodexConnection.qnt`: 対象フィーチャ `ai-connections.feature`（Codex App Server 固定接続・ログイン管理・Code Mode 検査）を MCP 駆動設計へ置き換えたため廃止した。外部開示のデータ境界とローカルメディア処理（文字起こし・話者識別・音声分離）の仕様検証は [ProposalWorkflow.qnt](ProposalWorkflow.qnt) へ移設した。
+
+モデルは発話認識、AI エージェントの意味判断、FFmpeg の画素・音声出力を抽象化している。これらの実行結果は対応表から関連する実装テストや実機の確認手順を参照できる。
 
 ## AI 編集結果の適用
 
-チャットで依頼した単一クリップ編集をいつ反映できるかを検査する。応答の到着と GUI による取り込みを別のイベントとし、その前後のキャンセル、字幕や区間入力の変更、素材や文字起こしの差し替え、手動のクリップ追加を扱う。応答を破棄する場合や素材全体を選んだ場合は編集と履歴を保持し、区間が変わる有効な応答はクリップと履歴に反映する。 [切り出しの失敗・中断・前提変更の BDD](../../docs/features/ai-clip-editing.feature#L81) · [チャット編集の BDD](../../docs/features/chat-editing.feature) · [作業履歴の BDD](../../docs/features/edit-history.feature) · [Quint モデル](ChatEdit.qnt)
+チャットで依頼した単一クリップ編集をいつ反映できるかを検査する。応答の到着と GUI による取り込みを別のイベントとし、その前後のキャンセル、字幕や区間入力の変更、素材や文字起こしの差し替え、手動のクリップ追加を扱う。応答を破棄する場合や素材全体を選んだ場合は編集と履歴を保持し、区間が変わる有効な応答はクリップと履歴に反映する。 [切り出しの失敗・中断・前提変更の BDD](../../docs/features/ai-clip-editing.feature#L81) · [MCP 編集の BDD](../../docs/features/mcp-editing.feature) · [作業履歴の BDD](../../docs/features/edit-history.feature) · [Quint モデル](ChatEdit.qnt)
 
 ## 開発時の使い方
 
@@ -47,7 +51,7 @@ CI も同じ手順でシナリオテスト、TLC による全探索、ITF フィ
 
 ## 作業履歴の Undo / Redo
 
-モデルでは編集済みのスナップショットの列と現在位置で履歴を表す。Rust 実装は Undo と Redo の二つのスタックを使う。操作と結果を ITF に記録し、Rust の受入テストで実際に同じ操作を行って照合する。 [Quint モデル](EditHistory.qnt) · [Rust 実装](../../rust/src/history.rs) · [受入テスト](../../rust/tests/history_acceptance.rs)
+モデルでは編集済みのスナップショットの列と現在位置で履歴を表す。Rust 実装は Undo と Redo の二つのスタックを使う。操作と結果を ITF に記録し、Rust の受入テストで実際に同じ操作を行って照合する。 [Quint モデル](EditHistory.qnt) · [Rust 実装](../../rust/crates/meditor-core/src/history.rs) · [受入テスト](../../rust/tests/history_acceptance.rs)
 
 | 操作 | 条件 | 遷移と結果 |
 | --- | --- | --- |
