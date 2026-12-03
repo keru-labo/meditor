@@ -471,3 +471,408 @@ fn meditor_ui_smoke_test_binary_exits_zero_and_fails_on_missing_project() -> Res
 
     Ok(())
 }
+
+#[test]
+fn flow_b_autonomous_multi_clip_ripple_graph_canvas_verify_accept_and_mp4_export() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let video_path = dir.path().join("flow_b_src.mp4");
+    // Solid dark-blue 6s 16:9 video so burned-in yellow subtitles are unambiguously detectable in pixels.
+    let status = Command::new(ffmpeg_on_path()?)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=0x102050:size=640x360:rate=30:duration=6",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(&video_path)
+        .stdin(Stdio::null())
+        .status()?;
+    ensure!(status.success(), "failed to generate Flow B fixture video");
+
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: 48_000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let voice_path = dir.path().join("voice.wav");
+    let mut voice_writer = hound::WavWriter::create(&voice_path, spec)?;
+    for frame in 0..(6 * 48_000) {
+        let t = frame as f64 / 48_000.0;
+        let sample = if (0.0..2.0).contains(&t) {
+            ((2.0 * std::f64::consts::PI * 440.0 * t).sin() * 26_000.0).round() as i16
+        } else if (4.0..6.0).contains(&t) {
+            ((2.0 * std::f64::consts::PI * 520.0 * t).sin() * 26_000.0).round() as i16
+        } else {
+            0
+        };
+        voice_writer.write_sample(sample)?;
+        voice_writer.write_sample(sample)?;
+    }
+    voice_writer.finalize()?;
+
+    let game_path = dir.path().join("game.wav");
+    let mut game_writer = hound::WavWriter::create(&game_path, spec)?;
+    for frame in 0..(6 * 48_000) {
+        let t = frame as f64 / 48_000.0;
+        let sample = ((2.0 * std::f64::consts::PI * 220.0 * t).sin() * 6_000.0).round() as i16;
+        game_writer.write_sample(sample)?;
+        game_writer.write_sample(sample)?;
+    }
+    game_writer.finalize()?;
+
+    let mut project = Project::new(
+        video_path,
+        vec![
+            Track {
+                path: voice_path,
+                name: "track_voice_a".into(),
+                offset_us: 0,
+                gain: 1.4,
+            },
+            Track {
+                path: game_path,
+                name: "track_game".into(),
+                offset_us: 0,
+                gain: 0.8,
+            },
+        ],
+    )?;
+    project.captions.push(Caption {
+        id: "sub_h1".into(),
+        start_us: 200_000,
+        end_us: 1_800_000,
+        speaker: "話者A".into(),
+        text: "HIGHLIGHT ONE".into(),
+    });
+    project.captions.push(Caption {
+        id: "sub_h2".into(),
+        start_us: 4_200_000,
+        end_us: 5_800_000,
+        speaker: "話者A".into(),
+        text: "HIGHLIGHT TWO".into(),
+    });
+    let project_path = dir.path().join("flow_b.json");
+    project.save(&project_path)?;
+
+    let socket_path = dir.path().join("flow_b.sock");
+    let state = LoadedDaemonSession::open(
+        &project_path,
+        Some("flow_b_proj".into()),
+        DataDisclosurePolicy::default(),
+    )?;
+    let mut daemon = spawn_daemon(state, socket_path.clone())?;
+
+    // 1. Agent perceives project state & initial loudness
+    let state_json = call_mcp_json(&socket_path, "inspect_project_state", json!({}))?;
+    assert_eq!(state_json["version"], 3);
+    assert_eq!(state_json["revision"], 1);
+    assert!(state_json.get("warnings").is_some());
+    let digest = state_json["state_digest"].as_str().unwrap().to_owned();
+
+    let loud_before = call_mcp_json(
+        &socket_path,
+        "measure_audio_loudness",
+        json!({
+            "target": { "kind": "committed" },
+            "time_basis": "timeline",
+            "range_us": [0, 2 * SECOND],
+            "scope": "mix"
+        }),
+    )?;
+    let before_lufs = loud_before["measurements"]["mix"]["integrated_lufs"]
+        .as_f64()
+        .unwrap();
+    let voice_adjust_db = (-14.0 - before_lufs + 20.0 * 1.4_f64.log10()).clamp(-24.0, 6.0);
+
+    // 2. Agent builds Flow B proposal: multi-clip assembly + ripple delete silence +
+    //    track gains + alimiter node + 9:16 canvas + yellow speaker subtitle style
+    let make_ops = |voice_gain_db: f64| {
+        json!([
+            {
+                "op": "clip.add",
+                "clip_id": "clip_h1",
+                "source_start_us": 0,
+                "source_end_us": 2 * SECOND,
+                "timeline_start_us": 0
+            },
+            {
+                "op": "clip.add",
+                "clip_id": "clip_silence",
+                "source_start_us": 2 * SECOND,
+                "source_end_us": 4 * SECOND,
+                "timeline_start_us": 2 * SECOND
+            },
+            {
+                "op": "clip.add",
+                "clip_id": "clip_h2",
+                "source_start_us": 4 * SECOND,
+                "source_end_us": 6 * SECOND,
+                "timeline_start_us": 4 * SECOND
+            },
+            {
+                "op": "clip.delete",
+                "clip_id": "clip_silence",
+                "ripple": true
+            },
+            {
+                "op": "audio.set_track_gain",
+                "track_id": "track_voice_a",
+                "gain_db": voice_gain_db
+            },
+            {
+                "op": "audio.set_track_gain",
+                "track_id": "track_game",
+                "gain_db": -12.0
+            },
+            {
+                "op": "graph.upsert_node",
+                "node_id": "node_mix_limiter",
+                "target_track_id": "mix",
+                "filter": "alimiter",
+                "params": { "limit": -1.0, "attack": 5.0, "release": 50.0, "level": false }
+            },
+            {
+                "op": "canvas.set_layout",
+                "aspect_ratio": "9:16",
+                "fit_mode": "cover",
+                "crop_x": 0.5,
+                "crop_y": 0.5,
+                "background_color": [0, 0, 0]
+            },
+            {
+                "op": "subtitle.set_style",
+                "scope": "speaker",
+                "speaker": "話者A",
+                "font_size": 56,
+                "text_color": [255, 240, 0],
+                "outline_color": [0, 0, 0],
+                "outline_width": 3
+            }
+        ])
+    };
+
+    let prop = call_mcp_json(
+        &socket_path,
+        "propose_edits",
+        json!({
+            "base_revision": 1,
+            "expected_digests": { "timeline": digest },
+            "summary": "Flow B: 見どころ構成 + 無音リップル削除 + -14 LUFS + 9:16 + 黄色字幕",
+            "rationale": "2見どころを結合し無音を詰め、-14 LUFS・9:16縦動画へ整形",
+            "operations": make_ops(voice_adjust_db)
+        }),
+    )?;
+    let proposal_id = prop["proposal_id"].as_str().unwrap().to_owned();
+
+    // Verify staged perception includes v3 filter_graph, multi-clip, and shifted subtitle
+    let staged_win = call_mcp_json(
+        &socket_path,
+        "read_timeline_window",
+        json!({
+            "target": { "kind": "proposal", "proposal_id": proposal_id },
+            "range_us": [0, 4 * SECOND],
+            "include": ["clips", "subtitles", "audio_settings", "filter_graph"]
+        }),
+    )?;
+    assert_eq!(staged_win["clips"].as_array().unwrap().len(), 2);
+    assert_eq!(staged_win["clips"][1]["clip_id"], "clip_h2");
+    assert_eq!(staged_win["clips"][1]["timeline_start_us"], 2 * SECOND);
+    assert_eq!(staged_win["filter_graph"].as_array().unwrap().len(), 1);
+    assert_eq!(staged_win["filter_graph"][0]["filter"], "alimiter");
+    let shifted_sub2 = staged_win["subtitles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "sub_h2")
+        .unwrap();
+    assert_eq!(shifted_sub2["start_us"], 2_200_000);
+    assert_eq!(shifted_sub2["style"]["text_color"], json!([255, 240, 0]));
+
+    // 3. Agent runs verify_proposal (loudness_target + subtitle_overlap_and_layout + ffmpeg_graph_dryrun)
+    let verify_checks = json!([
+        {
+            "kind": "loudness_target",
+            "range_us": [0, 4 * SECOND],
+            "scope": "mix",
+            "target_integrated_lufs": -14.0,
+            "tolerance_lu": 1.5,
+            "max_true_peak_dbtp": -0.5
+        },
+        { "kind": "subtitle_overlap_and_layout" },
+        { "kind": "ffmpeg_graph_dryrun", "range_us": [0, 4 * SECOND] }
+    ]);
+    let mut verified = call_mcp_json(
+        &socket_path,
+        "verify_proposal",
+        json!({ "proposal_id": proposal_id, "checks": verify_checks }),
+    )?;
+    if verified["overall_status"] != "pass" {
+        // Self-correction iteration using measured after_lufs (standard Flow B loop)
+        let after_lufs = verified["results"][0]["after"]["integrated_lufs"]
+            .as_f64()
+            .unwrap();
+        let refined_db = (voice_adjust_db + (-14.0 - after_lufs)).clamp(-24.0, 6.0);
+        let _ = call_mcp_json(
+            &socket_path,
+            "update_proposal",
+            json!({
+                "proposal_id": proposal_id,
+                "base_revision": 1,
+                "expected_digests": { "timeline": digest },
+                "rationale": "実測 LUFS に基づくゲイン再調整",
+                "operations": make_ops(refined_db)
+            }),
+        )?;
+        verified = call_mcp_json(
+            &socket_path,
+            "verify_proposal",
+            json!({ "proposal_id": proposal_id, "checks": verify_checks }),
+        )?;
+    }
+    assert_eq!(
+        verified["overall_status"], "pass",
+        "verify_proposal must PASS: {verified}"
+    );
+    let evidence_id = verified["evidence_id"].as_str().unwrap().to_owned();
+
+    // 4. Submit proposal for human review
+    let submitted = call_mcp_json(
+        &socket_path,
+        "submit_proposal_for_review",
+        json!({
+            "proposal_id": proposal_id,
+            "evidence_id": evidence_id,
+            "review_note": "Flow B 提案を確認してください",
+            "focus_timestamps_us": [500_000, 2_500_000]
+        }),
+    )?;
+    assert_eq!(submitted["status"], "pending_review");
+
+    // 5. Human accepts through UiController path
+    let mut ui = UiController::new(DaemonClient::new(UnixDaemonTransport::new(
+        socket_path.clone(),
+    )));
+    ui.refresh_all()?;
+    assert_eq!(ui.state().proposals.len(), 1);
+    assert_eq!(ui.state().proposals[0].overall_badge, "PASS");
+    let committed_rev = ui.accept_selected_proposal()?;
+    assert_eq!(committed_rev, 2);
+
+    // 6. Agent requests export (confirm_before_export) -> human approves via UiController
+    let export_mp4 = dir.path().join("flow_b_final.mp4");
+    let exp_req = call_mcp_json(
+        &socket_path,
+        "request_export",
+        json!({
+            "committed_revision": committed_rev,
+            "output_path": export_mp4.to_str().unwrap(),
+            "preset": "standard",
+            "aspect_ratio": "9:16",
+            "burn_subtitles": true,
+            "approval_mode": "confirm_before_export"
+        }),
+    )?;
+    assert_eq!(exp_req["status"], "pending_user_approval");
+    assert!(!export_mp4.exists(), "export must wait for human approval");
+    let export_job_id = exp_req["export_job_id"].as_str().unwrap().to_owned();
+
+    ui.refresh_export_jobs()?;
+    assert_eq!(ui.state().export_jobs.len(), 1);
+    let finished_job = ui.approve_export_job(&export_job_id, None)?;
+    assert_eq!(
+        finished_job.status,
+        meditor_core::proposal::ExportJobStatus::Succeeded,
+        "export job failed: {:?}",
+        finished_job.error
+    );
+    assert!(export_mp4.is_file(), "exported MP4 missing");
+
+    // 7. Independently verify the exported MP4 artifact:
+    // (a) 9:16 dimensions (720x1280) and ripple-shortened ~4.0s duration
+    let probed = meditord::media::probe_video_info(&export_mp4)?;
+    assert_eq!((probed.width, probed.height), (720, 1280));
+    assert!(
+        (3_600_000..=4_400_000).contains(&probed.duration_us),
+        "expected ~4s ripple-trimmed MP4, got {} us",
+        probed.duration_us
+    );
+
+    // (b) Burned-in yellow subtitle pixels at t = 2.8s (inside shifted sub_h2 [2.2s, 3.8s))
+    let frame_png = dir.path().join("exported_frame.png");
+    let frame_status = Command::new(ffmpeg_on_path()?)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-ss",
+            "2.8",
+            "-i",
+        ])
+        .arg(&export_mp4)
+        .args(["-frames:v", "1"])
+        .arg(&frame_png)
+        .stdin(Stdio::null())
+        .status()?;
+    ensure!(
+        frame_status.success(),
+        "failed to extract exported MP4 frame"
+    );
+    let img = image::open(&frame_png)?.to_rgb8();
+    assert_eq!((img.width(), img.height()), (720, 1280));
+    let yellow_pixels = img
+        .enumerate_pixels()
+        .filter(|(_, y, p)| *y > 640 && p[0] > 200 && p[1] > 180 && p[2] < 80)
+        .count();
+    assert!(
+        yellow_pixels > 50,
+        "expected burned-in yellow subtitle pixels in lower half of 9:16 frame, found {yellow_pixels}"
+    );
+
+    // (c) Measured loudness of exported MP4 within target tolerance (-14.0 ± 1.5 LUFS, TP <= -0.5 dBTP)
+    let loud_out = Command::new(ffmpeg_on_path()?)
+        .args(["-hide_banner", "-nostdin", "-i"])
+        .arg(&export_mp4)
+        .args([
+            "-af",
+            "loudnorm=I=-14:TP=-1.0:LRA=11:print_format=json",
+            "-f",
+            "null",
+            "-",
+        ])
+        .stdin(Stdio::null())
+        .output()?;
+    ensure!(
+        loud_out.status.success(),
+        "loudnorm probe of exported MP4 failed"
+    );
+    let stderr = String::from_utf8_lossy(&loud_out.stderr);
+    let json_start = stderr.rfind('{').context("loudnorm JSON missing")?;
+    let json_end = stderr[json_start..]
+        .find('}')
+        .map(|o| json_start + o + 1)
+        .context("loudnorm JSON incomplete")?;
+    let ln: Value = serde_json::from_str(&stderr[json_start..json_end])?;
+    let exported_lufs: f64 = ln["input_i"].as_str().unwrap().parse()?;
+    let exported_tp: f64 = ln["input_tp"].as_str().unwrap().parse()?;
+    assert!(
+        (exported_lufs - (-14.0)).abs() <= 1.5,
+        "exported MP4 integrated LUFS {exported_lufs:.2} outside -14.0 ± 1.5 LU"
+    );
+    assert!(
+        exported_tp <= -0.5,
+        "exported MP4 true peak {exported_tp:.2} dBTP exceeded -0.5 dBTP"
+    );
+
+    daemon.stop();
+    Ok(())
+}
