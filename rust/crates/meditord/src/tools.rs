@@ -12,12 +12,13 @@ use crate::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use meditor_core::{
+    history::RollbackPolicy,
     project::Project,
     proposal::{
         AnnotationId, DataDisclosurePolicy, EvidenceId, ExpectedDigests, McpProposalService,
-        ProposalError, ProposalId, ProposeEditsRequest, RevisionNumber, UpdateProposalRequest,
-        VerificationCheckResult, VerificationStatus, compute_caption_digest, compute_track_digest,
-        linear_gain_to_db,
+        ProposalError, ProposalId, ProposeEditsRequest, ProposeRollbackRequest, RevisionNumber,
+        UpdateProposalRequest, VerificationCheckResult, VerificationStatus, compute_caption_digest,
+        compute_track_digest, linear_gain_to_db,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -342,6 +343,25 @@ pub fn tool_definitions() -> Vec<Value> {
             }),
         ),
         tool_def(
+            "propose_rollback",
+            "Analyze EditHistory dependencies for a target history entry and optionally stage a rollback proposal without applying it directly.",
+            json!({
+                "type": "object",
+                "required": ["base_revision", "target_history_entry_id"],
+                "properties": {
+                    "project_id": { "type": "string" },
+                    "base_revision": { "type": "integer", "minimum": 1 },
+                    "target_history_entry_id": { "type": "string" },
+                    "dependency_policy": {
+                        "type": "string",
+                        "enum": ["inspect_only", "preserve_independent", "cascade_with_confirmation"],
+                        "default": "inspect_only"
+                    },
+                    "confirm_cascade": { "type": "boolean", "default": false }
+                }
+            }),
+        ),
+        tool_def(
             "verify_proposal",
             "Re-measure a staged proposal against the committed revision using real FFmpeg rendering and attach verification evidence.",
             json!({
@@ -454,6 +474,7 @@ pub fn dispatch_tool(
         "propose_edits" => handle_propose_edits(mcp, args),
         "update_proposal" => handle_update_proposal(mcp, args),
         "discard_proposal" => handle_discard_proposal(mcp, args),
+        "propose_rollback" => handle_propose_rollback(mcp, args),
         "verify_proposal" => handle_verify_proposal(policy, mcp, args),
         "compare_proposal_frames" => handle_compare_proposal_frames(policy, mcp, args),
         "submit_proposal_for_review" => handle_submit_proposal_for_review(mcp, args),
@@ -1569,6 +1590,58 @@ fn handle_discard_proposal(mcp: &mut McpProposalService<'_>, args: &Value) -> To
     }
 }
 
+fn handle_propose_rollback(mcp: &mut McpProposalService<'_>, args: &Value) -> ToolCallOutput {
+    let Some(base_rev) = args.get("base_revision").and_then(Value::as_u64) else {
+        return ToolCallOutput::err_json(ToolError::new(
+            "VALIDATION_FAILED",
+            "propose_rollback には base_revision (正の整数) が必須です",
+        ));
+    };
+    let Some(target_id) = args
+        .get("target_history_entry_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return ToolCallOutput::err_json(ToolError::new(
+            "VALIDATION_FAILED",
+            "propose_rollback には target_history_entry_id が必須です",
+        ));
+    };
+    let policy_str = args
+        .get("dependency_policy")
+        .and_then(Value::as_str)
+        .unwrap_or("inspect_only");
+    let dependency_policy = match RollbackPolicy::parse(policy_str) {
+        Ok(p) => p,
+        Err(err) => {
+            return ToolCallOutput::err_json(ToolError::new("VALIDATION_FAILED", err.to_string()));
+        }
+    };
+    let confirm_cascade = args
+        .get("confirm_cascade")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    match mcp.propose_rollback(ProposeRollbackRequest {
+        base_revision: RevisionNumber(base_rev),
+        target_history_entry_id: target_id.to_owned(),
+        dependency_policy,
+        confirm_cascade,
+    }) {
+        Ok(outcome) => ToolCallOutput::ok_json(json!({
+            "proposal_id": outcome.proposal_id.map(|id| id.0),
+            "status": outcome.status,
+            "dependency_policy": policy_str,
+            "target_history_entry_id": outcome.analysis.target_history_entry_id,
+            "target_summary": outcome.analysis.target_summary,
+            "impacted_descendants": outcome.analysis.impacted_descendants,
+            "independent_descendants": outcome.analysis.independent_descendants,
+            "requires_explicit_confirmation": outcome.analysis.requires_explicit_confirmation,
+        })),
+        Err(err) => ToolCallOutput::err_json(ToolError::from_proposal_error(err)),
+    }
+}
+
 fn handle_verify_proposal(
     policy: DataDisclosurePolicy,
     mcp: &mut McpProposalService<'_>,
@@ -2331,5 +2404,244 @@ mod tests {
     fn civil_date_matches_known_epoch_dates() {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(20_789), (2026, 12, 2));
+    }
+
+    #[test]
+    fn propose_rollback_supports_inspect_preserve_independent_and_cascade_policies() {
+        use meditor_core::{
+            human_review::HumanReviewController,
+            project::{Caption, SECOND, Track},
+            proposal::EditingSession,
+        };
+
+        let mut project = Project::new(
+            "vid.mp4".into(),
+            vec![Track {
+                path: "v.wav".into(),
+                name: "voice".into(),
+                offset_us: 0,
+                gain: 1.0,
+            }],
+        )
+        .unwrap();
+        project.captions.push(Caption {
+            id: "sub_01".into(),
+            start_us: 0,
+            end_us: 1_000_000,
+            speaker: "話者A".into(),
+            text: "初期".into(),
+        });
+        let mut session = EditingSession::new(project, 10 * SECOND);
+        let probe = VideoProbeInfo {
+            width: 640,
+            height: 360,
+            fps: 30.0,
+            duration_us: 10 * SECOND,
+            is_vfr: false,
+            has_edit_list: false,
+            has_audio_stream: false,
+        };
+        let policy = DataDisclosurePolicy::default();
+
+        // Commit chg_001: set track gain to -6 dB
+        let chg1 = {
+            let mut mcp = McpProposalService::new(&mut session);
+            let dig = mcp.current_revision().state_digest.0.clone();
+            let out = dispatch_tool(
+                "proj",
+                &probe,
+                policy,
+                &mut mcp,
+                "propose_edits",
+                &json!({
+                    "base_revision": 1,
+                    "expected_digests": { "timeline": dig },
+                    "summary": "音量変更",
+                    "operations": [{ "op": "audio.set_track_gain", "track_id": "voice", "gain_db": -6.0 }]
+                }),
+            );
+            assert!(!out.is_error);
+            let v: Value = serde_json::from_str(out.content[0]["text"].as_str().unwrap()).unwrap();
+            let pid = ProposalId(v["proposal_id"].as_str().unwrap().to_owned());
+            let ev = mcp
+                .record_verification(&pid, VerificationStatus::Pass, Vec::new(), Vec::new())
+                .unwrap()
+                .id
+                .clone();
+            mcp.submit_proposal_for_review(&pid, &ev, "ok", Vec::new())
+                .unwrap();
+            pid
+        };
+        let acc1 = HumanReviewController::new(&mut session)
+            .accept_proposal(&chg1)
+            .unwrap();
+        let chg1_id = acc1.history_entry_id.unwrap();
+
+        // Commit chg_002 (independent): edit subtitle
+        let chg2 = {
+            let mut mcp = McpProposalService::new(&mut session);
+            let dig = mcp.current_revision().state_digest.0.clone();
+            let out = dispatch_tool(
+                "proj",
+                &probe,
+                policy,
+                &mut mcp,
+                "propose_edits",
+                &json!({
+                    "base_revision": 2,
+                    "expected_digests": { "timeline": dig },
+                    "summary": "字幕修正",
+                    "operations": [{ "op": "subtitle.update", "subtitle_id": "sub_01", "text": "確定字幕" }]
+                }),
+            );
+            assert!(!out.is_error);
+            let v: Value = serde_json::from_str(out.content[0]["text"].as_str().unwrap()).unwrap();
+            let pid = ProposalId(v["proposal_id"].as_str().unwrap().to_owned());
+            let ev = mcp
+                .record_verification(&pid, VerificationStatus::Pass, Vec::new(), Vec::new())
+                .unwrap()
+                .id
+                .clone();
+            mcp.submit_proposal_for_review(&pid, &ev, "ok", Vec::new())
+                .unwrap();
+            pid
+        };
+        HumanReviewController::new(&mut session)
+            .accept_proposal(&chg2)
+            .unwrap();
+
+        // 1. inspect_only produces no proposal
+        let rb_pid = {
+            let mut mcp = McpProposalService::new(&mut session);
+            let inspect = dispatch_tool(
+                "proj",
+                &probe,
+                policy,
+                &mut mcp,
+                "propose_rollback",
+                &json!({
+                    "base_revision": 3,
+                    "target_history_entry_id": chg1_id,
+                    "dependency_policy": "inspect_only"
+                }),
+            );
+            assert!(!inspect.is_error);
+            let iv: Value =
+                serde_json::from_str(inspect.content[0]["text"].as_str().unwrap()).unwrap();
+            assert!(iv["proposal_id"].is_null());
+            assert_eq!(iv["requires_explicit_confirmation"], false);
+            assert_eq!(iv["independent_descendants"], json!(["chg_002"]));
+
+            // 2. preserve_independent creates a normal draft proposal (NOT applied yet)
+            let preserve = dispatch_tool(
+                "proj",
+                &probe,
+                policy,
+                &mut mcp,
+                "propose_rollback",
+                &json!({
+                    "base_revision": 3,
+                    "target_history_entry_id": chg1_id,
+                    "dependency_policy": "preserve_independent"
+                }),
+            );
+            assert!(!preserve.is_error);
+            let pv: Value =
+                serde_json::from_str(preserve.content[0]["text"].as_str().unwrap()).unwrap();
+            let pid = ProposalId(pv["proposal_id"].as_str().unwrap().to_owned());
+            assert_eq!(pv["status"], "draft");
+            // Committed state untouched before accept
+            assert!((mcp.project().audio[0].gain - 1.0).abs() > 0.1);
+            let ev = mcp
+                .record_verification(&pid, VerificationStatus::Pass, Vec::new(), Vec::new())
+                .unwrap()
+                .id
+                .clone();
+            mcp.submit_proposal_for_review(&pid, &ev, "rollback", Vec::new())
+                .unwrap();
+            pid
+        };
+
+        let acc_rb = HumanReviewController::new(&mut session)
+            .accept_proposal(&rb_pid)
+            .unwrap();
+        let rb_entry_id = acc_rb.history_entry_id.unwrap();
+        let rb_entry = session.history().entry(&rb_entry_id).unwrap();
+        assert_eq!(rb_entry.rollback_of.as_deref(), Some(chg1_id.as_str()));
+        // Gain restored to 1.0 while independent subtitle edit is preserved!
+        assert!((session.project().audio[0].gain - 1.0).abs() < 1e-6);
+        assert_eq!(session.project().captions[0].text, "確定字幕");
+
+        // 3. cascade_with_confirmation detects dependency on chg_002 if another edit touches sub_01
+        let chg4 = {
+            let mut mcp = McpProposalService::new(&mut session);
+            let dig = mcp.current_revision().state_digest.0.clone();
+            let out = dispatch_tool(
+                "proj",
+                &probe,
+                policy,
+                &mut mcp,
+                "propose_edits",
+                &json!({
+                    "base_revision": 4,
+                    "expected_digests": { "timeline": dig },
+                    "summary": "字幕さらに修正",
+                    "operations": [{ "op": "subtitle.update", "subtitle_id": "sub_01", "text": "最終字幕" }]
+                }),
+            );
+            let v: Value = serde_json::from_str(out.content[0]["text"].as_str().unwrap()).unwrap();
+            let pid = ProposalId(v["proposal_id"].as_str().unwrap().to_owned());
+            let ev = mcp
+                .record_verification(&pid, VerificationStatus::Pass, Vec::new(), Vec::new())
+                .unwrap()
+                .id
+                .clone();
+            mcp.submit_proposal_for_review(&pid, &ev, "ok", Vec::new())
+                .unwrap();
+            pid
+        };
+        HumanReviewController::new(&mut session)
+            .accept_proposal(&chg4)
+            .unwrap();
+
+        let mut mcp = McpProposalService::new(&mut session);
+        let unconfirmed = dispatch_tool(
+            "proj",
+            &probe,
+            policy,
+            &mut mcp,
+            "propose_rollback",
+            &json!({
+                "base_revision": 5,
+                "target_history_entry_id": "chg_002",
+                "dependency_policy": "cascade_with_confirmation"
+            }),
+        );
+        assert!(!unconfirmed.is_error);
+        let uv: Value =
+            serde_json::from_str(unconfirmed.content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(uv["status"], "confirmation_required");
+        assert_eq!(uv["requires_explicit_confirmation"], true);
+        assert!(uv["proposal_id"].is_null());
+        assert_eq!(uv["impacted_descendants"].as_array().unwrap().len(), 1);
+
+        let confirmed = dispatch_tool(
+            "proj",
+            &probe,
+            policy,
+            &mut mcp,
+            "propose_rollback",
+            &json!({
+                "base_revision": 5,
+                "target_history_entry_id": "chg_002",
+                "dependency_policy": "cascade_with_confirmation",
+                "confirm_cascade": true
+            }),
+        );
+        assert!(!confirmed.is_error);
+        let cv: Value =
+            serde_json::from_str(confirmed.content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(cv["status"], "draft");
+        assert!(cv["proposal_id"].as_str().is_some());
     }
 }

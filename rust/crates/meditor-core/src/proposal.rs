@@ -636,6 +636,7 @@ impl<'a> McpProposalService<'a> {
         "propose_edits",
         "update_proposal",
         "discard_proposal",
+        "propose_rollback",
         "verify_proposal",
         "compare_proposal_frames",
         "submit_proposal_for_review",
