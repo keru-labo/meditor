@@ -2,7 +2,7 @@
 //! Kept independent of Slint so workflows can be unit-tested headlessly.
 
 use crate::{
-    client::{DaemonClient, DaemonTransport},
+    client::{DaemonClient, DaemonTransport, ExportJobDto},
     frame::decode_base64_image,
     model::{
         AttachedContextView, AudioTrackItem, CaptionItem, ClippingSpanItem, ConnectionStatus,
@@ -133,7 +133,37 @@ impl<T: DaemonTransport> UiController<T> {
 
         let ann_list = self.client.read_annotations(true)?;
         self.state.open_annotations = ann_list.annotations;
+        if let Ok(export_list) = self.client.list_export_jobs() {
+            self.state.export_jobs = export_list.export_jobs;
+        }
         Ok(())
+    }
+
+    pub fn refresh_export_jobs(&mut self) -> Result<()> {
+        let export_list = self.client.list_export_jobs()?;
+        self.state.export_jobs = export_list.export_jobs;
+        Ok(())
+    }
+
+    pub fn approve_export_job(
+        &mut self,
+        export_job_id: &str,
+        output_path: Option<&str>,
+    ) -> Result<ExportJobDto> {
+        let job = self.client.approve_export(export_job_id, output_path)?;
+        let _ = self.refresh_export_jobs();
+        self.state.status_message = format!(
+            "書き出しジョブ {} を承認しました ({:?})",
+            job.export_job_id, job.status
+        );
+        Ok(job)
+    }
+
+    pub fn reject_export_job(&mut self, export_job_id: &str, reason: &str) -> Result<ExportJobDto> {
+        let job = self.client.reject_export(export_job_id, reason)?;
+        let _ = self.refresh_export_jobs();
+        self.state.status_message = format!("書き出しジョブ {} を却下しました", job.export_job_id);
+        Ok(job)
     }
 
     pub fn reload_timeline_window(&mut self) -> Result<()> {
@@ -941,6 +971,10 @@ mod tests {
                         }),
                     ))
                 }
+                "human.list_export_jobs" => Ok(RpcResponse::ok(
+                    json!(1),
+                    json!({ "revision": st.revision, "export_jobs": [] }),
+                )),
                 other => anyhow::bail!("unexpected rpc: {other}"),
             }
         }

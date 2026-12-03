@@ -13,19 +13,21 @@ use crate::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use meditor_core::{
+    export::ExportSettings,
     history::RollbackPolicy,
-    project::Project,
+    project::{CanvasAspect, Project},
     proposal::{
-        AnnotationId, DataDisclosurePolicy, EvidenceId, ExpectedDigests, McpProposalService,
-        ProposalError, ProposalId, ProposeEditsRequest, ProposeRollbackRequest, RevisionNumber,
-        UpdateProposalRequest, VerificationCheckResult, VerificationStatus, compute_caption_digest,
-        compute_track_digest, linear_gain_to_db,
+        AnnotationId, DataDisclosurePolicy, EvidenceId, ExpectedDigests, ExportApprovalMode,
+        McpProposalService, ProposalError, ProposalId, ProposeEditsRequest, ProposeRollbackRequest,
+        RequestExportRequest, RevisionNumber, UpdateProposalRequest, VerificationCheckResult,
+        VerificationStatus, compute_caption_digest, compute_track_digest, linear_gain_to_db,
     },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -173,6 +175,11 @@ impl ToolError {
                 Self::new("VALIDATION_FAILED", format!("作業履歴の変更 ID が見つかりません: {id}"))
                     .with_detail("target_history_entry_id", json!(id))
             }
+            ProposalError::ExportJobNotFound(id) => Self::new(
+                "VALIDATION_FAILED",
+                format!("書き出しジョブが見つかりません: {}", id.0),
+            )
+            .with_detail("export_job_id", json!(id.0)),
         }
     }
 }
@@ -385,6 +392,23 @@ pub fn tool_definitions() -> Vec<Value> {
             }),
         ),
         tool_def(
+            "request_export",
+            "Lock a committed revision and resolved settings for MP4 export; defaults to confirm_before_export (human-only approval). Rejects proposal targets.",
+            json!({
+                "type": "object",
+                "required": ["committed_revision"],
+                "properties": {
+                    "project_id": { "type": "string" },
+                    "committed_revision": { "type": "integer", "minimum": 1 },
+                    "output_path": { "type": "string" },
+                    "preset": { "type": "string", "enum": ["standard", "high", "compact"], "default": "standard" },
+                    "aspect_ratio": { "type": "string", "enum": ["source", "16:9", "9:16"], "default": "source" },
+                    "burn_subtitles": { "type": "boolean", "default": true },
+                    "approval_mode": { "type": "string", "enum": ["confirm_before_export", "export_immediately"], "default": "confirm_before_export" }
+                }
+            }),
+        ),
+        tool_def(
             "verify_proposal",
             "Re-measure a staged proposal against the committed revision using real FFmpeg rendering and attach verification evidence.",
             json!({
@@ -499,6 +523,7 @@ pub fn dispatch_tool(
         "discard_proposal" => handle_discard_proposal(mcp, args),
         "propose_rollback" => handle_propose_rollback(mcp, args),
         "run_local_media_job" => handle_run_local_media_job(mcp, args),
+        "request_export" => handle_request_export(mcp, args),
         "verify_proposal" => handle_verify_proposal(policy, mcp, args),
         "compare_proposal_frames" => handle_compare_proposal_frames(policy, mcp, args),
         "submit_proposal_for_review" => handle_submit_proposal_for_review(mcp, args),
@@ -1661,6 +1686,91 @@ fn handle_propose_rollback(mcp: &mut McpProposalService<'_>, args: &Value) -> To
             "impacted_descendants": outcome.analysis.impacted_descendants,
             "independent_descendants": outcome.analysis.independent_descendants,
             "requires_explicit_confirmation": outcome.analysis.requires_explicit_confirmation,
+        })),
+        Err(err) => ToolCallOutput::err_json(ToolError::from_proposal_error(err)),
+    }
+}
+
+fn handle_request_export(mcp: &mut McpProposalService<'_>, args: &Value) -> ToolCallOutput {
+    if args
+        .get("target")
+        .and_then(|t| t.get("kind"))
+        .and_then(Value::as_str)
+        == Some("proposal")
+        || args.get("proposal_id").is_some_and(|v| !v.is_null())
+    {
+        return ToolCallOutput::err_json(ToolError::new(
+            "VALIDATION_FAILED",
+            "書き出し依頼は確定済みの編集版のみ対象です。未確定の編集提案は指定できません。",
+        ));
+    }
+    let Some(committed_rev) = args.get("committed_revision").and_then(Value::as_u64) else {
+        return ToolCallOutput::err_json(ToolError::new(
+            "VALIDATION_FAILED",
+            "request_export には committed_revision (正の整数) が必須です",
+        ));
+    };
+    let output_path = args
+        .get("output_path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let preset = args
+        .get("preset")
+        .and_then(Value::as_str)
+        .unwrap_or("standard");
+    let aspect_override = match args.get("aspect_ratio").and_then(Value::as_str) {
+        None | Some("source") => None,
+        Some(raw) => match CanvasAspect::parse(raw) {
+            Ok(a) => Some(a),
+            Err(err) => {
+                return ToolCallOutput::err_json(ToolError::new(
+                    "VALIDATION_FAILED",
+                    err.to_string(),
+                ));
+            }
+        },
+    };
+    let burn_subtitles = args
+        .get("burn_subtitles")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let approval_mode_str = args
+        .get("approval_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("confirm_before_export");
+    let approval_mode = match ExportApprovalMode::parse(approval_mode_str) {
+        Ok(mode) => mode,
+        Err(msg) => return ToolCallOutput::err_json(ToolError::new("VALIDATION_FAILED", msg)),
+    };
+
+    let settings = match ExportSettings::from_v3(
+        preset,
+        aspect_override,
+        burn_subtitles,
+        mcp.project().canvas,
+    ) {
+        Ok(s) => s,
+        Err(err) => {
+            return ToolCallOutput::err_json(ToolError::new("VALIDATION_FAILED", err.to_string()));
+        }
+    };
+
+    match mcp.request_export(RequestExportRequest {
+        committed_revision: RevisionNumber(committed_rev),
+        output_path,
+        settings,
+        approval_mode,
+    }) {
+        Ok(job) => ToolCallOutput::ok_json(json!({
+            "export_job_id": job.id.0,
+            "locked_revision": job.locked_revision.0,
+            "locked_state_digest": job.locked_state_digest.0,
+            "approval_mode": job.approval_mode,
+            "status": job.status,
+            "output_path": job.final_output_path.as_ref().or(job.output_path.as_ref()).map(|p| p.display().to_string()),
+            "resolved_settings": job.resolved_settings,
+            "error": job.error,
         })),
         Err(err) => ToolCallOutput::err_json(ToolError::from_proposal_error(err)),
     }

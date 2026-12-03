@@ -3,7 +3,7 @@
 
 use crate::{
     client::{
-        AnnotationEntryDto, ClippingSpanDto, EvidenceCheckDto, LoudnessMetricsDto,
+        AnnotationEntryDto, ClippingSpanDto, EvidenceCheckDto, ExportJobDto, LoudnessMetricsDto,
         ProposalChangeDto, ProposalDetailDto, SubtitleEntryDto, TargetSpec, TrackMetaDto,
         WaveformBinDto,
     },
@@ -397,6 +397,7 @@ pub struct UiState {
     pub active_right_tab: RightTab,
     pub proposals: Vec<ProposalReviewView>,
     pub selected_proposal_id: Option<String>,
+    pub export_jobs: Vec<ExportJobDto>,
     pub reject_reason: String,
     pub status_message: String,
     pub error_message: Option<String>,
@@ -433,6 +434,7 @@ impl Default for UiState {
             active_right_tab: RightTab::Proposals,
             proposals: Vec::new(),
             selected_proposal_id: None,
+            export_jobs: Vec::new(),
             reject_reason: String::new(),
             status_message: String::new(),
             error_message: None,

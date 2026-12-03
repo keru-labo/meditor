@@ -4,6 +4,7 @@
 //! [`crate::human_review::HumanReviewController`] commits a proposal to a [`Revision`].
 
 use crate::{
+    export::{ExportSettings, ExportSnapshot},
     history::{
         Edit, EditHistory, EditTarget, HistoryEntry, ImpactedDescendant, RollbackAnalysis,
         RollbackPolicy,
@@ -99,6 +100,87 @@ pub struct AnnotationId(pub String);
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct EvidenceId(pub String);
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ExportJobId(pub String);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportApprovalMode {
+    #[default]
+    ConfirmBeforeExport,
+    ExportImmediately,
+}
+
+impl ExportApprovalMode {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "confirm_before_export" => Ok(Self::ConfirmBeforeExport),
+            "export_immediately" => Ok(Self::ExportImmediately),
+            other => Err(format!(
+                "不正な approval_mode です: {other} (confirm_before_export / export_immediately)"
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportJobStatus {
+    PendingUserApproval,
+    Running,
+    Succeeded,
+    Failed,
+    Rejected,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ResolvedExportSettings {
+    pub preset: String,
+    pub crf: String,
+    pub aspect_ratio: String,
+    pub fit_mode: String,
+    pub burn_subtitles: bool,
+}
+
+impl ResolvedExportSettings {
+    pub fn from_export_settings(settings: ExportSettings) -> Self {
+        let canvas = settings.canvas_layout();
+        Self {
+            preset: settings.preset_str().to_owned(),
+            crf: settings.crf().to_owned(),
+            aspect_ratio: canvas.aspect_ratio.as_str().to_owned(),
+            fit_mode: match canvas.fit_mode {
+                crate::project::CanvasFitMode::Contain => "contain".to_owned(),
+                crate::project::CanvasFitMode::Cover => "cover".to_owned(),
+            },
+            burn_subtitles: settings.burn_subtitles(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct ExportJob {
+    pub id: ExportJobId,
+    pub locked_revision: RevisionNumber,
+    pub locked_state_digest: StateDigest,
+    pub output_path: Option<PathBuf>,
+    pub final_output_path: Option<PathBuf>,
+    pub resolved_settings: ResolvedExportSettings,
+    pub approval_mode: ExportApprovalMode,
+    pub status: ExportJobStatus,
+    pub error: Option<String>,
+    pub(crate) snapshot: ExportSnapshot,
+}
+
+#[derive(Clone, Debug)]
+pub struct RequestExportRequest {
+    pub committed_revision: RevisionNumber,
+    pub output_path: Option<PathBuf>,
+    pub settings: ExportSettings,
+    pub approval_mode: ExportApprovalMode,
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExpectedDigests {
@@ -378,6 +460,7 @@ pub enum ProposalError {
         requires_explicit_confirmation: bool,
     },
     HistoryEntryNotFound(String),
+    ExportJobNotFound(ExportJobId),
 }
 
 impl ProposalError {
@@ -390,6 +473,7 @@ impl ProposalError {
             Self::ProposalNotFound(_) => "PROPOSAL_NOT_FOUND",
             Self::DependencyConflict { .. } => "DEPENDENCY_CONFLICT",
             Self::HistoryEntryNotFound(_) => "VALIDATION_FAILED",
+            Self::ExportJobNotFound(_) => "VALIDATION_FAILED",
         }
     }
 }
@@ -440,6 +524,9 @@ impl fmt::Display for ProposalError {
             Self::HistoryEntryNotFound(id) => {
                 write!(f, "VALIDATION_FAILED: history entry not found: {id}")
             }
+            Self::ExportJobNotFound(id) => {
+                write!(f, "VALIDATION_FAILED: export job not found: {}", id.0)
+            }
         }
     }
 }
@@ -456,10 +543,12 @@ pub struct EditingSession {
     pub(crate) proposals: Vec<Proposal>,
     pub(crate) annotations: Vec<Annotation>,
     pub(crate) local_transcriptions: BTreeMap<String, Vec<Caption>>,
+    pub(crate) export_jobs: Vec<ExportJob>,
     next_proposal_seq: u64,
     next_annotation_seq: u64,
     next_evidence_seq: u64,
     next_job_seq: u64,
+    next_export_seq: u64,
 }
 
 impl EditingSession {
@@ -480,10 +569,12 @@ impl EditingSession {
             proposals: Vec::new(),
             annotations: Vec::new(),
             local_transcriptions: BTreeMap::new(),
+            export_jobs: Vec::new(),
             next_proposal_seq: 0,
             next_annotation_seq: 0,
             next_evidence_seq: 0,
             next_job_seq: 0,
+            next_export_seq: 0,
         }
     }
 
@@ -541,6 +632,25 @@ impl EditingSession {
     pub(crate) fn allocate_job_id(&mut self) -> String {
         self.next_job_seq += 1;
         format!("job_{:03}", self.next_job_seq)
+    }
+
+    pub(crate) fn allocate_export_job_id(&mut self) -> ExportJobId {
+        self.next_export_seq += 1;
+        ExportJobId(format!("exp_{:03}", self.next_export_seq))
+    }
+
+    pub fn export_jobs(&self) -> &[ExportJob] {
+        &self.export_jobs
+    }
+
+    pub(crate) fn export_job_mut(
+        &mut self,
+        id: &ExportJobId,
+    ) -> Result<&mut ExportJob, ProposalError> {
+        self.export_jobs
+            .iter_mut()
+            .find(|job| job.id == *id)
+            .ok_or_else(|| ProposalError::ExportJobNotFound(id.clone()))
     }
 
     pub(crate) fn check_freshness(
@@ -648,6 +758,7 @@ impl<'a> McpProposalService<'a> {
         "discard_proposal",
         "propose_rollback",
         "run_local_media_job",
+        "request_export",
         "verify_proposal",
         "compare_proposal_frames",
         "submit_proposal_for_review",
@@ -707,6 +818,75 @@ impl<'a> McpProposalService<'a> {
             .values()
             .next_back()
             .map(Vec::as_slice)
+    }
+
+    pub fn export_jobs(&self) -> &[ExportJob] {
+        self.session.export_jobs()
+    }
+
+    pub fn request_export(
+        &mut self,
+        request: RequestExportRequest,
+    ) -> Result<&ExportJob, ProposalError> {
+        let current_rev = self.session.revision.number;
+        if request.committed_revision != current_rev {
+            return Err(ProposalError::StaleReference {
+                expected_revision: request.committed_revision,
+                current_revision: current_rev,
+                changed_targets: vec!["revision".to_owned()],
+            });
+        }
+        if request.approval_mode == ExportApprovalMode::ExportImmediately
+            && request.output_path.is_none()
+        {
+            return Err(ProposalError::ValidationFailed {
+                operation_index: 0,
+                reason: "approval_mode=\"export_immediately\" では output_path が必須です"
+                    .to_owned(),
+            });
+        }
+
+        let snapshot = ExportSnapshot::capture(
+            &self.session.project,
+            self.session.duration_us,
+            0,
+            0,
+            request.settings,
+        );
+        let id = self.session.allocate_export_job_id();
+        let resolved_settings = ResolvedExportSettings::from_export_settings(request.settings);
+        let locked_state_digest = self.session.revision.state_digest.clone();
+
+        let (status, final_output_path, error) = match request.approval_mode {
+            ExportApprovalMode::ConfirmBeforeExport => {
+                (ExportJobStatus::PendingUserApproval, None, None)
+            }
+            ExportApprovalMode::ExportImmediately => {
+                let dest = request.output_path.clone().expect("checked above");
+                match snapshot.clone().write(dest) {
+                    Ok(written) => (ExportJobStatus::Succeeded, Some(written), None),
+                    Err(err) => (ExportJobStatus::Failed, None, Some(err.to_string())),
+                }
+            }
+        };
+
+        self.session.export_jobs.push(ExportJob {
+            id,
+            locked_revision: current_rev,
+            locked_state_digest,
+            output_path: request.output_path,
+            final_output_path,
+            resolved_settings,
+            approval_mode: request.approval_mode,
+            status,
+            error,
+            snapshot,
+        });
+        Ok(self
+            .session
+            .export_jobs
+            .last()
+            .expect("just pushed export job"))
     }
 
     pub fn resolve_project(

@@ -29,8 +29,8 @@ use meditor_core::{
     human_review::HumanReviewController,
     project::{ClipRange, Project},
     proposal::{
-        AnnotationStatus, AnnotationTarget, DataDisclosurePolicy, EditingSession,
-        McpProposalService, Proposal, ProposalId, linear_gain_to_db,
+        AnnotationStatus, AnnotationTarget, DataDisclosurePolicy, EditingSession, ExportJob,
+        ExportJobId, McpProposalService, Proposal, ProposalId, linear_gain_to_db,
     },
 };
 use serde_json::{Value, json};
@@ -530,6 +530,78 @@ fn dispatch_rpc(
                 }
             }
         }
+        "human.list_export_jobs" => {
+            let guard = shared.lock().expect("daemon state lock");
+            let jobs: Vec<Value> = guard
+                .session
+                .export_jobs()
+                .iter()
+                .map(serialize_export_job_for_ui)
+                .collect();
+            Some(RpcResponse::ok(
+                id,
+                json!({
+                    "revision": guard.session.revision().number.0,
+                    "export_jobs": jobs,
+                }),
+            ))
+        }
+        "human.approve_export" => {
+            let Some(job_id) = params.get("export_job_id").and_then(Value::as_str) else {
+                return Some(RpcResponse::err(
+                    id,
+                    INVALID_PARAMS,
+                    "export_job_id が必須です",
+                    None,
+                ));
+            };
+            let output_override = params
+                .get("output_path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            let mut guard = shared.lock().expect("daemon state lock");
+            match HumanReviewController::new(&mut guard.session)
+                .approve_export_job(&ExportJobId(job_id.to_owned()), output_override)
+            {
+                Ok(job) => Some(RpcResponse::ok(id, serialize_export_job_for_ui(job))),
+                Err(err) => {
+                    let tool_err = ToolError::from_proposal_error(err);
+                    Some(RpcResponse::err(
+                        id,
+                        INTERNAL_ERROR,
+                        tool_err.message,
+                        Some(json!({ "code": tool_err.code })),
+                    ))
+                }
+            }
+        }
+        "human.reject_export" => {
+            let Some(job_id) = params.get("export_job_id").and_then(Value::as_str) else {
+                return Some(RpcResponse::err(
+                    id,
+                    INVALID_PARAMS,
+                    "export_job_id が必須です",
+                    None,
+                ));
+            };
+            let reason = params.get("reason").and_then(Value::as_str).unwrap_or("");
+            let mut guard = shared.lock().expect("daemon state lock");
+            match HumanReviewController::new(&mut guard.session)
+                .reject_export_job(&ExportJobId(job_id.to_owned()), reason)
+            {
+                Ok(job) => Some(RpcResponse::ok(id, serialize_export_job_for_ui(job))),
+                Err(err) => {
+                    let tool_err = ToolError::from_proposal_error(err);
+                    Some(RpcResponse::err(
+                        id,
+                        INTERNAL_ERROR,
+                        tool_err.message,
+                        Some(json!({ "code": tool_err.code })),
+                    ))
+                }
+            }
+        }
         other => Some(RpcResponse::err(
             id,
             METHOD_NOT_FOUND,
@@ -546,6 +618,24 @@ pub fn validate_project_path(path: &Path) -> Result<()> {
         path.display()
     );
     Ok(())
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn serialize_export_job_for_ui(job: &ExportJob) -> Value {
+    json!({
+        "export_job_id": job.id.0,
+        "locked_revision": job.locked_revision.0,
+        "locked_state_digest": job.locked_state_digest.0,
+        "approval_mode": job.approval_mode,
+        "status": job.status,
+        "output_path": job
+            .final_output_path
+            .as_ref()
+            .or(job.output_path.as_ref())
+            .map(|p| p.display().to_string()),
+        "resolved_settings": job.resolved_settings,
+        "error": job.error,
+    })
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -1131,6 +1221,100 @@ mod tests {
         assert_eq!(direct_result["changed"], true);
         assert_eq!(direct_result["revision"], 2);
         assert_eq!(direct_result["actor"], "human");
+
+        handle.stop();
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn request_export_rejects_proposals_parks_for_human_approval_and_exports_mp4() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let project_path = create_test_fixture(dir.path())?;
+        let socket_path = dir.path().join("meditor_export.sock");
+        let state =
+            LoadedDaemonSession::open(&project_path, None, DataDisclosurePolicy::default())?;
+        let mut handle = spawn_daemon(state, socket_path.clone())?;
+
+        // 1. Proposal target is rejected
+        let rej = call_unix_rpc(
+            &socket_path,
+            "mcp.tools.call",
+            json!({
+                "name": "request_export",
+                "arguments": {
+                    "committed_revision": 1,
+                    "target": { "kind": "proposal", "proposal_id": "prop_001" }
+                }
+            }),
+        )?;
+        assert_eq!(rej.result.unwrap()["isError"], true);
+
+        // 2. confirm_before_export (default) parks as pending_user_approval
+        let out_mp4 = dir.path().join("approved_out.mp4");
+        let req = call_unix_rpc(
+            &socket_path,
+            "mcp.tools.call",
+            json!({
+                "name": "request_export",
+                "arguments": {
+                    "committed_revision": 1,
+                    "output_path": out_mp4.to_str().unwrap(),
+                    "preset": "compact",
+                    "aspect_ratio": "9:16",
+                    "burn_subtitles": true
+                }
+            }),
+        )?;
+        let req_res = req.result.unwrap();
+        assert_eq!(req_res["isError"], false);
+        let req_json: Value =
+            serde_json::from_str(req_res["content"][0]["text"].as_str().unwrap())?;
+        assert_eq!(req_json["status"], "pending_user_approval");
+        assert!(!out_mp4.exists());
+        let job_id = req_json["export_job_id"].as_str().unwrap().to_owned();
+
+        // 3. Human UI lists and approves the export job
+        let list = call_unix_rpc(&socket_path, "human.list_export_jobs", json!({}))?;
+        assert_eq!(
+            list.result.unwrap()["export_jobs"][0]["export_job_id"],
+            job_id
+        );
+
+        let approved = call_unix_rpc(
+            &socket_path,
+            "human.approve_export",
+            json!({ "export_job_id": job_id }),
+        )?;
+        let app_json = approved.result.unwrap();
+        assert_eq!(app_json["status"], "succeeded");
+        assert!(out_mp4.is_file());
+        let probed = media::probe_video_info(&out_mp4)?;
+        assert_eq!((probed.width, probed.height), (720, 1280));
+
+        // 4. export_immediately writes MP4 directly
+        let imm_mp4 = dir.path().join("immediate_out.mp4");
+        let imm = call_unix_rpc(
+            &socket_path,
+            "mcp.tools.call",
+            json!({
+                "name": "request_export",
+                "arguments": {
+                    "committed_revision": 1,
+                    "output_path": imm_mp4.to_str().unwrap(),
+                    "preset": "compact",
+                    "aspect_ratio": "source",
+                    "burn_subtitles": true,
+                    "approval_mode": "export_immediately"
+                }
+            }),
+        )?;
+        let imm_res = imm.result.unwrap();
+        assert_eq!(imm_res["isError"], false);
+        let imm_json: Value =
+            serde_json::from_str(imm_res["content"][0]["text"].as_str().unwrap())?;
+        assert_eq!(imm_json["status"], "succeeded");
+        assert!(imm_mp4.is_file());
 
         handle.stop();
         Ok(())

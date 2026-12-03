@@ -6,12 +6,13 @@
 use crate::{
     history::{ChangeActor, Edit, EditTarget, summarize_edit_batch},
     proposal::{
-        Annotation, AnnotationId, AnnotationStatus, AnnotationTarget, EditingSession, Proposal,
-        ProposalError, ProposalId, ProposalStatus, Revision, VerificationStatus,
-        apply_edits_via_history,
+        Annotation, AnnotationId, AnnotationStatus, AnnotationTarget, EditingSession, ExportJob,
+        ExportJobId, ExportJobStatus, Proposal, ProposalError, ProposalId, ProposalStatus,
+        Revision, VerificationStatus, apply_edits_via_history,
     },
 };
 use anyhow::Result;
+use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AcceptOutcome {
@@ -229,6 +230,67 @@ impl<'a> HumanReviewController<'a> {
             .redo(&mut self.session.project, self.session.duration_us)?;
         Ok(target.map(|target| (self.session.bump_revision(), target)))
     }
+
+    pub fn list_export_jobs(&self) -> &[ExportJob] {
+        self.session.export_jobs()
+    }
+
+    /// Human-only export approval: executes the snapshot locked at `request_export` time.
+    pub fn approve_export_job(
+        &mut self,
+        id: &ExportJobId,
+        output_path_override: Option<PathBuf>,
+    ) -> Result<&ExportJob, ProposalError> {
+        let job = self.session.export_job_mut(id)?;
+        if job.status != ExportJobStatus::PendingUserApproval {
+            return Err(ProposalError::ValidationFailed {
+                operation_index: 0,
+                reason: format!(
+                    "書き出しジョブ {} は状態 {:?} のため承認開始できません",
+                    id.0, job.status
+                ),
+            });
+        }
+        let destination = output_path_override
+            .or_else(|| job.output_path.clone())
+            .ok_or_else(|| ProposalError::ValidationFailed {
+                operation_index: 0,
+                reason: "書き出し先パス (output_path) を指定してください".to_owned(),
+            })?;
+        job.status = ExportJobStatus::Running;
+        match job.snapshot.clone().write(destination) {
+            Ok(written) => {
+                job.status = ExportJobStatus::Succeeded;
+                job.final_output_path = Some(written);
+                job.error = None;
+            }
+            Err(err) => {
+                job.status = ExportJobStatus::Failed;
+                job.error = Some(err.to_string());
+            }
+        }
+        Ok(job)
+    }
+
+    pub fn reject_export_job(
+        &mut self,
+        id: &ExportJobId,
+        reason: impl Into<String>,
+    ) -> Result<&ExportJob, ProposalError> {
+        let job = self.session.export_job_mut(id)?;
+        if job.status != ExportJobStatus::PendingUserApproval {
+            return Err(ProposalError::ValidationFailed {
+                operation_index: 0,
+                reason: format!(
+                    "書き出しジョブ {} は状態 {:?} のため却下できません",
+                    id.0, job.status
+                ),
+            });
+        }
+        job.status = ExportJobStatus::Rejected;
+        job.error = Some(reason.into());
+        Ok(job)
+    }
 }
 
 #[cfg(test)]
@@ -436,10 +498,11 @@ mod tests {
 
     #[test]
     fn mcp_tool_list_never_exposes_accept() {
+        assert_eq!(McpProposalService::exposed_tools().len(), 17);
         assert!(
             !McpProposalService::exposed_tools()
                 .iter()
-                .any(|tool| tool.contains("accept"))
+                .any(|tool| tool.contains("accept") || tool.contains("approve"))
         );
     }
 

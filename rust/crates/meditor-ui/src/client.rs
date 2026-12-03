@@ -5,7 +5,10 @@ use anyhow::Context;
 use anyhow::{Result, anyhow, bail};
 use meditor_core::{
     history::Edit,
-    proposal::{AnnotationStatus, AnnotationTarget, ProposalStatus, VerificationStatus},
+    proposal::{
+        AnnotationStatus, AnnotationTarget, ExportJobStatus, ProposalStatus,
+        ResolvedExportSettings, VerificationStatus,
+    },
 };
 #[cfg(not(unix))]
 use meditord::rpc::UNSUPPORTED_TRANSPORT_ERROR;
@@ -463,6 +466,27 @@ pub struct DirectEditDto {
     pub actor: Option<String>,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+pub struct ExportJobDto {
+    pub export_job_id: String,
+    pub locked_revision: u64,
+    #[serde(default)]
+    pub locked_state_digest: String,
+    pub status: ExportJobStatus,
+    #[serde(default)]
+    pub output_path: Option<String>,
+    pub resolved_settings: ResolvedExportSettings,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ExportJobListDto {
+    pub revision: u64,
+    #[serde(default)]
+    pub export_jobs: Vec<ExportJobDto>,
+}
+
 pub struct DaemonClient<T: DaemonTransport> {
     transport: T,
 }
@@ -727,6 +751,35 @@ impl<T: DaemonTransport> DaemonClient<T> {
 
     pub fn apply_direct_edit(&self, edit: &Edit) -> Result<DirectEditDto> {
         let val = self.call_rpc("human.apply_direct_edit", json!({ "edit": edit }))?;
+        Ok(serde_json::from_value(val)?)
+    }
+
+    pub fn list_export_jobs(&self) -> Result<ExportJobListDto> {
+        let val = self.call_rpc("human.list_export_jobs", json!({}))?;
+        Ok(serde_json::from_value(val)?)
+    }
+
+    pub fn approve_export(
+        &self,
+        export_job_id: &str,
+        output_path: Option<&str>,
+    ) -> Result<ExportJobDto> {
+        let mut params = json!({ "export_job_id": export_job_id });
+        if let Some(path) = output_path {
+            params["output_path"] = json!(path);
+        }
+        let val = self.call_rpc("human.approve_export", params)?;
+        Ok(serde_json::from_value(val)?)
+    }
+
+    pub fn reject_export(&self, export_job_id: &str, reason: &str) -> Result<ExportJobDto> {
+        let val = self.call_rpc(
+            "human.reject_export",
+            json!({
+                "export_job_id": export_job_id,
+                "reason": reason,
+            }),
+        )?;
         Ok(serde_json::from_value(val)?)
     }
 

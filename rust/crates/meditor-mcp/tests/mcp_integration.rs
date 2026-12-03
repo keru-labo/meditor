@@ -306,10 +306,18 @@ fn full_mcp_perceive_propose_verify_submit_loop_over_stdio() -> Result<()> {
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    assert_eq!(tool_names.len(), 14, "expected 14 Phase 1 MCP tools");
+    assert_eq!(tool_names.len(), 17, "expected 17 DESIGN §2 MCP tools");
+    for required in ["propose_rollback", "run_local_media_job", "request_export"] {
+        assert!(
+            tool_names.contains(&required),
+            "tools/list missing Phase 3 tool {required}: {tool_names:?}"
+        );
+    }
     assert!(
-        !tool_names.iter().any(|name| name.contains("accept")),
-        "tools/list must never expose any accept tool: {tool_names:?}"
+        !tool_names.iter().any(|name| name.contains("accept")
+            || name.contains("approve")
+            || name.starts_with("human.")),
+        "tools/list must never expose any accept/approve/human tool: {tool_names:?}"
     );
     let accept_attempt = client.request(
         "tools/call",
