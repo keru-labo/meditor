@@ -1,0 +1,835 @@
+import { Button, LineEdit, ListView, ScrollView, TextEdit } from "std-widgets.slint";
+
+export struct SubtitleBlock {
+    id: string,
+    label: string,
+    start-ratio: float,
+    width-ratio: float,
+    selected: bool,
+}
+
+export struct WaveformBar {
+    x-ratio: float,
+    width-ratio: float,
+    height-ratio: float,
+}
+
+export struct ClippingTick {
+    x-ratio: float,
+    width-ratio: float,
+}
+
+export struct WaveformTrackRow {
+    track-id: string,
+    gain-label: string,
+    bins: [WaveformBar],
+    clipping-ticks: [ClippingTick],
+    has-selection: bool,
+    selection-start-ratio: float,
+    selection-width-ratio: float,
+}
+
+export struct ProposalListRow {
+    proposal-id: string,
+    summary: string,
+    badge: string,
+    selected: bool,
+}
+
+export struct ProposalChangeRow {
+    target-label: string,
+    diff-text: string,
+    timestamp-label: string,
+    timestamp-us: int,
+}
+
+export struct EvidenceRow {
+    kind: string,
+    badge: string,
+    detail: string,
+}
+
+export struct OpenAnnotationRow {
+    id: string,
+    summary: string,
+}
+
+export component CheckWindow inherits Window {
+    title: "meditor — チェック・注釈 UI";
+    preferred-width: 1240px;
+    preferred-height: 780px;
+    min-width: 920px;
+    min-height: 620px;
+    background: #101219;
+
+    in property <bool> connected: false;
+    in property <string> project-name: "プロジェクト未接続";
+    in property <string> revision-label: "Rev -";
+    in property <int> pending-proposal-count: 0;
+    in property <int> open-annotation-count: 0;
+    in property <string> error-banner: "";
+    in property <string> status-message: "";
+
+    in property <image> preview-frame;
+    in property <string> active-caption-text: "";
+    in property <string> active-subtitle-id: "";
+    in property <bool> active-caption-selected: false;
+    in property <bool> is-playing: false;
+    in property <float> playhead-ratio: 0.0;
+    in property <string> timecode-label: "00:00.00 / 00:00.00";
+    in property <bool> has-proposal-to-compare: false;
+    in property <bool> showing-proposal: false;
+    in property <string> compare-label: "確定版";
+
+    in property <[SubtitleBlock]> subtitle-blocks;
+    in property <[WaveformTrackRow]> waveform-tracks;
+
+    // Right panel tab (0 = Proposals, 1 = Annotations)
+    in-out property <int> right-tab: 0;
+
+    in property <[ProposalListRow]> proposal-rows;
+    in property <string> selected-proposal-id: "";
+    in property <string> selected-proposal-summary: "";
+    in property <string> selected-proposal-badge: "";
+    in property <string> selected-proposal-note: "";
+    in property <[ProposalChangeRow]> proposal-changes;
+    in property <[EvidenceRow]> proposal-evidence;
+    in-out property <string> reject-reason: "";
+
+    in property <bool> has-selection: false;
+    in property <string> selection-kind-label: "未選択";
+    in property <[string]> attached-context-lines;
+    in-out property <string> annotation-comment: "";
+    in-out property <string> request-context-text: "";
+    in property <[OpenAnnotationRow]> open-annotations;
+
+    // Fine-adjust bar (0 = none, 1 = subtitle, 2 = audio track)
+    in property <int> fine-adjust-mode: 0;
+    in property <string> fine-adjust-label: "";
+    in property <string> fine-subtitle-start-label: "";
+    in property <string> fine-subtitle-end-label: "";
+    in-out property <string> fine-subtitle-text: "";
+    in property <string> fine-track-gain-label: "";
+
+    callback refresh-clicked();
+    callback toggle-playback();
+    callback seek-ratio(float);
+    callback step-frame(int);
+    callback toggle-compare();
+    callback select-subtitle(string);
+    callback select-waveform-range(string, float, float);
+    callback select-proposal(string);
+    callback jump-to-timestamp-us(int);
+    callback accept-proposal();
+    callback reject-proposal(bool);
+    callback submit-annotation();
+    callback copy-request-context();
+    callback nudge-subtitle-start(int);
+    callback nudge-subtitle-end(int);
+    callback apply-subtitle-text();
+    callback nudge-track-gain(float);
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 10px;
+
+        Rectangle {
+            height: 44px;
+            background: #171b26;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: #273043;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 12px;
+                alignment: start;
+
+                Text {
+                    text: root.project-name;
+                    color: #eef2ff;
+                    font-size: 15px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Rectangle {
+                    width: 68px;
+                    height: 24px;
+                    y: 10px;
+                    background: #23304a;
+                    border-radius: 4px;
+                    Text {
+                        text: root.revision-label;
+                        color: #93c5fd;
+                        font-size: 12px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+                Rectangle {
+                    width: 126px;
+                    height: 24px;
+                    y: 10px;
+                    background: root.pending-proposal-count > 0 ? #3b2f18 : #1e2433;
+                    border-radius: 4px;
+                    Text {
+                        text: "未確認の提案: " + root.pending-proposal-count + "件";
+                        color: root.pending-proposal-count > 0 ? #fbbf24 : #94a3b8;
+                        font-size: 12px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+                Rectangle {
+                    width: 112px;
+                    height: 24px;
+                    y: 10px;
+                    background: #1e2433;
+                    border-radius: 4px;
+                    Text {
+                        text: "未解決注釈: " + root.open-annotation-count + "件";
+                        color: #cbd5e1;
+                        font-size: 12px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Button {
+                    text: "再読込";
+                    clicked => { root.refresh-clicked(); }
+                }
+            }
+        }
+
+        if !root.error-banner.is-empty: Rectangle {
+            min-height: 34px;
+            background: #3f181c;
+            border-color: #ef4444;
+            border-width: 1px;
+            border-radius: 6px;
+            HorizontalLayout {
+                padding: 8px;
+                Text {
+                    text: "エラー: " + root.error-banner;
+                    color: #fecaca;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        HorizontalLayout {
+            vertical-stretch: 1;
+            spacing: 12px;
+
+            VerticalLayout {
+                horizontal-stretch: 3;
+                spacing: 8px;
+
+                Rectangle {
+                    vertical-stretch: 2;
+                    min-height: 260px;
+                    background: #090b10;
+                    border-color: root.showing-proposal ? #f59e0b : #2d3549;
+                    border-width: root.showing-proposal ? 2px : 1px;
+                    border-radius: 8px;
+                    clip: true;
+
+                    Image {
+                        x: 2px;
+                        y: 2px;
+                        width: parent.width - 4px;
+                        height: parent.height - 4px;
+                        source: root.preview-frame;
+                        image-fit: contain;
+                    }
+
+                    if !root.active-caption-text.is-empty: Rectangle {
+                        width: min(parent.width - 40px, 680px);
+                        height: caption-text.preferred-height + 16px;
+                        x: (parent.width - self.width) / 2;
+                        y: parent.height - self.height - 16px;
+                        background: #090b10bb;
+                        border-radius: 6px;
+                        border-width: root.active-caption-selected ? 2px : 1px;
+                        border-color: root.active-caption-selected ? #60a5fa : #334155;
+
+                        caption-text := Text {
+                            x: 10px;
+                            y: 8px;
+                            width: parent.width - 20px;
+                            text: root.active-caption-text;
+                            color: #ffffff;
+                            font-size: 18px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                if !root.active-subtitle-id.is-empty {
+                                    root.select-subtitle(root.active-subtitle-id);
+                                }
+                            }
+                        }
+                    }
+
+                    if !root.connected: Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "meditord へ接続できません";
+                        color: #94a3b8;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    height: 32px;
+                    Button {
+                        text: "|<";
+                        enabled: root.connected;
+                        clicked => { root.seek-ratio(0.0); }
+                    }
+                    Button {
+                        text: "<1f";
+                        enabled: root.connected;
+                        clicked => { root.step-frame(-1); }
+                    }
+                    Button {
+                        text: root.is-playing ? "一時停止" : "再生";
+                        enabled: root.connected;
+                        clicked => { root.toggle-playback(); }
+                    }
+                    Button {
+                        text: "1f>";
+                        enabled: root.connected;
+                        clicked => { root.step-frame(1); }
+                    }
+                    Button {
+                        text: ">|";
+                        enabled: root.connected;
+                        clicked => { root.seek-ratio(1.0); }
+                    }
+                    Text {
+                        text: root.timecode-label;
+                        color: #cbd5e1;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button {
+                        text: root.showing-proposal ? "比較: 提案版 (確定版へ戻す)" : "比較: 確定版 (提案版を見る)";
+                        enabled: root.connected && root.has-proposal-to-compare;
+                        clicked => { root.toggle-compare(); }
+                    }
+                }
+
+                scrub-bar := Rectangle {
+                    height: 22px;
+                    background: #1b2232;
+                    border-radius: 4px;
+                    border-width: 1px;
+                    border-color: #2c364d;
+
+                    Rectangle {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width * clamp(root.playhead-ratio, 0.0, 1.0);
+                        height: parent.height;
+                        background: #2b3f66;
+                        border-radius: 4px;
+                    }
+                    Rectangle {
+                        x: min(parent.width - 2px, parent.width * clamp(root.playhead-ratio, 0.0, 1.0));
+                        y: 0px;
+                        width: 2px;
+                        height: parent.height;
+                        background: #93c5fd;
+                    }
+                    scrub-touch := TouchArea {
+                        enabled: root.connected;
+                        pointer-event(event) => {
+                            if event.kind == PointerEventKind.down || (event.kind == PointerEventKind.move && self.pressed) {
+                                root.seek-ratio(clamp(self.mouse-x / max(1px, scrub-bar.width), 0.0, 1.0));
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 40px;
+                    background: #141925;
+                    border-radius: 5px;
+                    border-width: 1px;
+                    border-color: #252e42;
+                    clip: true;
+
+                    Text {
+                        x: 8px;
+                        y: 2px;
+                        text: "字幕帯 (クリックで選択)";
+                        color: #64748b;
+                        font-size: 10px;
+                    }
+
+                    for sub in root.subtitle-blocks: Rectangle {
+                        x: parent.width * clamp(sub.start-ratio, 0.0, 1.0);
+                        y: 16px;
+                        width: max(20px, parent.width * clamp(sub.width-ratio, 0.01, 1.0));
+                        height: 20px;
+                        background: sub.selected ? #1d4ed8 : #26324a;
+                        border-width: sub.selected ? 2px : 1px;
+                        border-color: sub.selected ? #93c5fd : #475569;
+                        border-radius: 3px;
+                        clip: true;
+
+                        Text {
+                            x: 4px;
+                            width: parent.width - 8px;
+                            height: parent.height;
+                            text: sub.label;
+                            color: #f1f5f9;
+                            font-size: 10px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.select-subtitle(sub.id); }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    min-height: 92px;
+                    background: #141925;
+                    border-radius: 5px;
+                    border-width: 1px;
+                    border-color: #252e42;
+
+                    ScrollView {
+                        width: parent.width;
+                        height: parent.height;
+
+                        VerticalLayout {
+                            padding: 6px;
+                            spacing: 6px;
+
+                            for track in root.waveform-tracks: wave-row := Rectangle {
+                                height: 52px;
+                                background: #0f1420;
+                                border-radius: 4px;
+                                border-width: 1px;
+                                border-color: #222c40;
+                                property <float> drag-start: 0.0;
+                                property <float> drag-current: 0.0;
+                                property <bool> dragging: false;
+
+                                Text {
+                                    x: 6px;
+                                    y: 2px;
+                                    text: track.track-id + " (" + track.gain-label + ") — ドラッグで区間選択";
+                                    color: #94a3b8;
+                                    font-size: 10px;
+                                }
+
+                                for bin in track.bins: Rectangle {
+                                    x: parent.width * clamp(bin.x-ratio, 0.0, 1.0);
+                                    y: 48px - max(2px, 30px * clamp(bin.height-ratio, 0.0, 1.0));
+                                    width: max(2px, parent.width * clamp(bin.width-ratio, 0.002, 1.0) - 1px);
+                                    height: max(2px, 30px * clamp(bin.height-ratio, 0.0, 1.0));
+                                    background: #38bdf888;
+                                }
+
+                                // Clipping warning ticks (> -0.3 dBTP)
+                                for tick in track.clipping-ticks: Rectangle {
+                                    x: parent.width * clamp(tick.x-ratio, 0.0, 1.0);
+                                    y: 16px;
+                                    width: max(3px, parent.width * clamp(tick.width-ratio, 0.004, 1.0));
+                                    height: 32px;
+                                    background: #ef4444aa;
+                                }
+
+                                if track.has-selection && !wave-row.dragging: Rectangle {
+                                    x: parent.width * clamp(track.selection-start-ratio, 0.0, 1.0);
+                                    y: 16px;
+                                    width: max(4px, parent.width * clamp(track.selection-width-ratio, 0.01, 1.0));
+                                    height: 32px;
+                                    background: #3b82f644;
+                                    border-width: 1px;
+                                    border-color: #60a5fa;
+                                }
+
+                                if wave-row.dragging: Rectangle {
+                                    x: parent.width * min(wave-row.drag-start, wave-row.drag-current);
+                                    y: 16px;
+                                    width: max(4px, parent.width * abs(wave-row.drag-current - wave-row.drag-start));
+                                    height: 32px;
+                                    background: #60a5fa55;
+                                    border-width: 1px;
+                                    border-color: #93c5fd;
+                                }
+
+                                TouchArea {
+                                    enabled: root.connected;
+                                    mouse-cursor: crosshair;
+                                    pointer-event(event) => {
+                                        let ratio = clamp(self.mouse-x / max(1px, wave-row.width), 0.0, 1.0);
+                                        if event.kind == PointerEventKind.down {
+                                            wave-row.drag-start = ratio;
+                                            wave-row.drag-current = ratio;
+                                            wave-row.dragging = true;
+                                        } else if event.kind == PointerEventKind.move && wave-row.dragging {
+                                            wave-row.drag-current = ratio;
+                                        } else if event.kind == PointerEventKind.up && wave-row.dragging {
+                                            wave-row.drag-current = ratio;
+                                            wave-row.dragging = false;
+                                            root.select-waveform-range(track.track-id, wave-row.drag-start, wave-row.drag-current);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Fine-adjust bar (DESIGN §4.2.6 minimum)
+                Rectangle {
+                    height: 68px;
+                    background: #171c29;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: #293349;
+
+                    if root.fine-adjust-mode == 0: HorizontalLayout {
+                        padding: 10px;
+                        Text {
+                            text: "微調整バー: 字幕または波形区間を選択すると直接微調整できます (適用時は人手編集版として確定)";
+                            color: #94a3b8;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    if root.fine-adjust-mode == 1: VerticalLayout {
+                        padding: 6px;
+                        spacing: 4px;
+                        HorizontalLayout {
+                            spacing: 4px;
+                            Text { text: root.fine-adjust-label + " 開始:"; color: #cbd5e1; font-size: 11px; vertical-alignment: center; }
+                            Button { text: "-0.1s"; clicked => { root.nudge-subtitle-start(-100000); } }
+                            Button { text: "-0.05s"; clicked => { root.nudge-subtitle-start(-50000); } }
+                            Text { text: root.fine-subtitle-start-label; color: #93c5fd; font-size: 11px; vertical-alignment: center; }
+                            Button { text: "+0.05s"; clicked => { root.nudge-subtitle-start(50000); } }
+                            Button { text: "+0.1s"; clicked => { root.nudge-subtitle-start(100000); } }
+                            Text { text: "終了:"; color: #cbd5e1; font-size: 11px; vertical-alignment: center; }
+                            Button { text: "-0.1s"; clicked => { root.nudge-subtitle-end(-100000); } }
+                            Button { text: "-0.05s"; clicked => { root.nudge-subtitle-end(-50000); } }
+                            Text { text: root.fine-subtitle-end-label; color: #93c5fd; font-size: 11px; vertical-alignment: center; }
+                            Button { text: "+0.05s"; clicked => { root.nudge-subtitle-end(50000); } }
+                            Button { text: "+0.1s"; clicked => { root.nudge-subtitle-end(100000); } }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Text { text: "本文:"; color: #cbd5e1; font-size: 11px; vertical-alignment: center; }
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                text <=> root.fine-subtitle-text;
+                                accepted => { root.apply-subtitle-text(); }
+                            }
+                            Button {
+                                text: "適用";
+                                clicked => { root.apply-subtitle-text(); }
+                            }
+                        }
+                    }
+
+                    if root.fine-adjust-mode == 2: HorizontalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+                        Text {
+                            text: "微調整 (" + root.fine-adjust-label + ") ゲイン:";
+                            color: #cbd5e1;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+                        Button { text: "-0.5 dB"; clicked => { root.nudge-track-gain(-0.5); } }
+                        Text {
+                            text: root.fine-track-gain-label;
+                            color: #93c5fd;
+                            font-size: 13px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                        Button { text: "+0.5 dB"; clicked => { root.nudge-track-gain(0.5); } }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                }
+            }
+
+            Rectangle {
+                width: 390px;
+                background: #151924;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: #273043;
+
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 8px;
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Button {
+                            horizontal-stretch: 1;
+                            text: "提案レビュー (" + root.pending-proposal-count + ")";
+                            primary: root.right-tab == 0;
+                            clicked => { root.right-tab = 0; }
+                        }
+                        Button {
+                            horizontal-stretch: 1;
+                            text: "注釈 (" + root.open-annotation-count + ")";
+                            primary: root.right-tab == 1;
+                            clicked => { root.right-tab = 1; }
+                        }
+                    }
+
+                    if root.right-tab == 0: VerticalLayout {
+                        vertical-stretch: 1;
+                        spacing: 8px;
+
+                        if root.proposal-rows.length == 0: Text {
+                            text: "保留中の編集提案はありません。";
+                            color: #94a3b8;
+                            font-size: 12px;
+                        }
+
+                        if root.proposal-rows.length > 0: VerticalLayout {
+                            vertical-stretch: 1;
+                            spacing: 6px;
+
+                            for prop in root.proposal-rows: Rectangle {
+                                height: 34px;
+                                background: prop.selected ? #233252 : #1b2232;
+                                border-radius: 5px;
+                                border-width: 1px;
+                                border-color: prop.selected ? #60a5fa : #2c364d;
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    spacing: 6px;
+                                    Text {
+                                        text: prop.proposal-id + " [" + prop.badge + "]";
+                                        color: prop.badge == "PASS" ? #4ade80 : prop.badge == "WARN" ? #fbbf24 : #f87171;
+                                        font-size: 11px;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: prop.summary;
+                                        color: #e2e8f0;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                                TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.select-proposal(prop.proposal-id); }
+                                }
+                            }
+
+                            if !root.selected-proposal-note.is-empty: Text {
+                                text: root.selected-proposal-note;
+                                color: #cbd5e1;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+
+                            Text { text: "変更一覧 (クリックで該当時刻へ移動):"; color: #94a3b8; font-size: 11px; }
+                            ListView {
+                                vertical-stretch: 1;
+                                for ch in root.proposal-changes: Rectangle {
+                                    height: 44px;
+                                    background: #101521;
+                                    border-radius: 4px;
+                                    HorizontalLayout {
+                                        padding: 6px;
+                                        spacing: 6px;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            Text { text: ch.target-label; color: #e2e8f0; font-size: 11px; font-weight: 600; }
+                                            Text { text: ch.diff-text; color: #93c5fd; font-size: 11px; overflow: elide; }
+                                        }
+                                        Button {
+                                            text: ch.timestamp-label + " へ";
+                                            clicked => { root.jump-to-timestamp-us(ch.timestamp-us); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Text { text: "確認証跡 (Before -> After):"; color: #94a3b8; font-size: 11px; }
+                            ListView {
+                                vertical-stretch: 1;
+                                for ev in root.proposal-evidence: Rectangle {
+                                    min-height: 40px;
+                                    background: #101521;
+                                    border-radius: 4px;
+                                    VerticalLayout {
+                                        padding: 6px;
+                                        spacing: 2px;
+                                        Text {
+                                            text: "[" + ev.badge + "] " + ev.kind;
+                                            color: ev.badge == "PASS" ? #4ade80 : ev.badge == "WARN" ? #fbbf24 : #f87171;
+                                            font-size: 11px;
+                                            font-weight: 700;
+                                        }
+                                        Text {
+                                            text: ev.detail;
+                                            color: #cbd5e1;
+                                            font-size: 11px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+
+                            LineEdit {
+                                placeholder-text: "却下理由（任意）";
+                                text <=> root.reject-reason;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Button {
+                                    horizontal-stretch: 1;
+                                    text: "承認 (Accept)";
+                                    primary: true;
+                                    enabled: !root.selected-proposal-id.is-empty;
+                                    clicked => { root.accept-proposal(); }
+                                }
+                                Button {
+                                    text: "却下";
+                                    enabled: !root.selected-proposal-id.is-empty;
+                                    clicked => { root.reject-proposal(false); }
+                                }
+                            }
+                            Button {
+                                text: "注釈を付けて再依頼";
+                                enabled: !root.selected-proposal-id.is-empty;
+                                clicked => { root.reject-proposal(true); }
+                            }
+                        }
+                    }
+
+                    if root.right-tab == 1: VerticalLayout {
+                        vertical-stretch: 1;
+                        spacing: 6px;
+
+                        Text {
+                            text: "選択対象: " + root.selection-kind-label;
+                            color: #e2e8f0;
+                            font-size: 12px;
+                            font-weight: 600;
+                        }
+
+                        Rectangle {
+                            background: #101521;
+                            border-radius: 5px;
+                            border-width: 1px;
+                            border-color: #263147;
+                            VerticalLayout {
+                                padding: 8px;
+                                spacing: 3px;
+                                Text { text: "自動添付コンテキスト:"; color: #93c5fd; font-size: 11px; font-weight: 600; }
+                                if root.attached-context-lines.length == 0: Text {
+                                    text: "字幕または波形区間を選択すると設定値と計測値が自動添付されます。";
+                                    color: #64748b;
+                                    font-size: 11px;
+                                    wrap: word-wrap;
+                                }
+                                for line in root.attached-context-lines: Text {
+                                    text: "・" + line;
+                                    color: #cbd5e1;
+                                    font-size: 11px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        Text { text: "依頼コメント:"; color: #94a3b8; font-size: 11px; }
+                        TextEdit {
+                            height: 70px;
+                            text <=> root.annotation-comment;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Button {
+                                horizontal-stretch: 1;
+                                text: "注釈を追加";
+                                primary: true;
+                                enabled: root.connected && root.has-selection;
+                                clicked => { root.submit-annotation(); }
+                            }
+                            Button {
+                                text: "依頼コンテキストコピー";
+                                enabled: root.connected && (root.has-selection || !root.request-context-text.is-empty);
+                                clicked => { root.copy-request-context(); }
+                            }
+                        }
+
+                        Text { text: "依頼コンテキスト出力 (選択・コピー可能):"; color: #94a3b8; font-size: 11px; }
+                        TextEdit {
+                            height: 110px;
+                            read-only: true;
+                            text <=> root.request-context-text;
+                        }
+
+                        Text { text: "登録済みの未解決注釈:"; color: #94a3b8; font-size: 11px; }
+                        ListView {
+                            vertical-stretch: 1;
+                            for ann in root.open-annotations: Rectangle {
+                                height: 28px;
+                                background: #101521;
+                                border-radius: 4px;
+                                HorizontalLayout {
+                                    padding-left: 6px;
+                                    padding-right: 6px;
+                                    spacing: 6px;
+                                    Text { text: ann.id; color: #93c5fd; font-size: 11px; vertical-alignment: center; }
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: ann.summary;
+                                        color: #cbd5e1;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !root.status-message.is-empty: Text {
+            text: root.status-message;
+            color: #94a3b8;
+            font-size: 11px;
+            overflow: elide;
+        }
+    }
+}
