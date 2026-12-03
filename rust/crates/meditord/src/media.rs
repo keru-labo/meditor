@@ -1,7 +1,9 @@
 //! FFmpeg/ffprobe video frame, BS.1770-4 / EBU R128 loudness, and waveform measurement.
 
+use crate::cache::{CachedWaveformAudio, SessionRuntime, loudness_cache_key, waveform_cache_key};
 use anyhow::{Context, Result, bail, ensure};
 use meditor_core::{
+    caption_overlay::CaptionIntervalIndex,
     export::{atempo_chain, caption_script_for_project, ffmpeg_on_path},
     project::{CanvasAspect, Caption, ClipRange, GraphNodeKind, Project, SECOND, Track, VideoClip},
 };
@@ -9,6 +11,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -16,6 +19,10 @@ use std::{
 };
 
 pub const LOUDNESS_STANDARD: &str = "ITU-R BS.1770-4 / EBU R128 (FFmpeg loudnorm)";
+
+fn default_loudness_standard() -> &'static str {
+    LOUDNESS_STANDARD
+}
 const MAX_WAVEFORM_BINS: usize = 200;
 const MAX_CLIPPING_SPANS: usize = 50;
 const MAX_SERIES_POINTS: usize = 200;
@@ -147,22 +154,23 @@ pub struct FrameComparisonOutput {
     pub comparisons: Vec<FrameComparisonEntry>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClippingSpan {
     pub start_us: i64,
     pub end_us: i64,
     pub max_dbtp: f64,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ShortTermPoint {
     pub offset_us: i64,
     pub short_term_lufs: f64,
     pub momentary_lufs: f64,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LoudnessMetrics {
+    #[serde(skip_deserializing, default = "default_loudness_standard")]
     pub standard: &'static str,
     pub integrated_lufs: f64,
     pub short_term_max_lufs: f64,
@@ -173,18 +181,18 @@ pub struct LoudnessMetrics {
     pub sample_peak_dbfs: f64,
     pub noise_floor_dbfs: f64,
     pub clipping_spans: Vec<ClippingSpan>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub short_term_series: Option<Vec<ShortTermPoint>>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WaveformBin {
     pub offset_us: i64,
     pub rms_dbfs: f64,
     pub peak_dbfs: f64,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SpeechSegment {
     pub start_us: i64,
     pub end_us: i64,
@@ -193,7 +201,7 @@ pub struct SpeechSegment {
     pub confidence: f64,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SilenceSegment {
     pub start_us: i64,
     pub end_us: i64,
@@ -493,37 +501,66 @@ pub fn active_subtitles_at(
     duration_us: i64,
     timeline_us: i64,
 ) -> Vec<ActiveSubtitleObservation> {
+    active_subtitles_at_indexed(project, duration_us, timeline_us, None)
+}
+
+pub fn active_subtitles_at_indexed(
+    project: &Project,
+    duration_us: i64,
+    timeline_us: i64,
+    caption_index: Option<&CaptionIntervalIndex>,
+) -> Vec<ActiveSubtitleObservation> {
     let range = project.playback_range(duration_us);
     let font_scale = f64::from(project.subtitle_style.font_size) / 360.0;
+    let observe = |caption: &Caption| -> Option<ActiveSubtitleObservation> {
+        if caption.text.is_empty() {
+            return None;
+        }
+        let lines: Vec<&str> = caption.text.lines().collect();
+        let line_count = lines.len().max(1);
+        let max_chars = lines
+            .iter()
+            .map(|line| line.chars().count())
+            .max()
+            .unwrap_or(0);
+        let est_w = (max_chars as f64 * font_scale * 0.56).clamp(0.12, 0.96);
+        let est_h = (line_count as f64 * font_scale * 1.35).clamp(0.06, 0.45);
+        let overflow_warning = max_chars > 28 || line_count > 2 || est_w > 0.90;
+        Some(ActiveSubtitleObservation {
+            id: caption.id.clone(),
+            speaker: caption.speaker.clone(),
+            text: caption.text.clone(),
+            bbox_norm: BboxNorm {
+                x: round_n(((1.0 - est_w) / 2.0).max(0.02), 3),
+                y: round_n((0.94 - est_h).max(0.05), 3),
+                w: round_n(est_w, 3),
+                h: round_n(est_h, 3),
+            },
+            line_count,
+            overflow_warning,
+        })
+    };
+
+    if let Some(index) = caption_index {
+        let query_us = if project.captions_use_source_time {
+            timeline_us.saturating_add(range.source_start_us)
+        } else {
+            timeline_us
+        };
+        return index
+            .active_rows_at(query_us)
+            .into_iter()
+            .filter_map(|row| project.captions.get(row).and_then(observe))
+            .collect();
+    }
+
     project
         .captions
         .iter()
         .filter_map(|caption| {
             let (tl_start, tl_end, _, _) = caption_times(project, range, caption);
-            if timeline_us >= tl_start && timeline_us < tl_end && !caption.text.is_empty() {
-                let lines: Vec<&str> = caption.text.lines().collect();
-                let line_count = lines.len().max(1);
-                let max_chars = lines
-                    .iter()
-                    .map(|line| line.chars().count())
-                    .max()
-                    .unwrap_or(0);
-                let est_w = (max_chars as f64 * font_scale * 0.56).clamp(0.12, 0.96);
-                let est_h = (line_count as f64 * font_scale * 1.35).clamp(0.06, 0.45);
-                let overflow_warning = max_chars > 28 || line_count > 2 || est_w > 0.90;
-                Some(ActiveSubtitleObservation {
-                    id: caption.id.clone(),
-                    speaker: caption.speaker.clone(),
-                    text: caption.text.clone(),
-                    bbox_norm: BboxNorm {
-                        x: round_n(((1.0 - est_w) / 2.0).max(0.02), 3),
-                        y: round_n((0.94 - est_h).max(0.05), 3),
-                        w: round_n(est_w, 3),
-                        h: round_n(est_h, 3),
-                    },
-                    line_count,
-                    overflow_warning,
-                })
+            if timeline_us >= tl_start && timeline_us < tl_end {
+                observe(caption)
             } else {
                 None
             }
@@ -548,6 +585,15 @@ pub fn inspect_video_frames(
     duration_us: i64,
     params: &FrameInspectParams<'_>,
 ) -> Result<FrameInspectionOutput> {
+    inspect_video_frames_indexed(project, duration_us, params, None)
+}
+
+pub fn inspect_video_frames_indexed(
+    project: &Project,
+    duration_us: i64,
+    params: &FrameInspectParams<'_>,
+    caption_index: Option<&CaptionIntervalIndex>,
+) -> Result<FrameInspectionOutput> {
     ensure!(
         (1..=9).contains(&params.timestamps_us.len()),
         "timestamps_us は 1〜9 点で指定してください"
@@ -567,7 +613,8 @@ pub fn inspect_video_frames(
     for (index, &requested_us) in params.timestamps_us.iter().enumerate() {
         let (timeline_us, source_us, clip_id, video_path) =
             resolve_point_detail(project, duration_us, params.time_basis, requested_us)?;
-        let active_subtitles = active_subtitles_at(project, duration_us, timeline_us);
+        let active_subtitles =
+            active_subtitles_at_indexed(project, duration_us, timeline_us, caption_index);
         let frame_png = workdir.path().join(format!("frame_{index}.png"));
         render_single_frame_png(
             workdir.path(),
@@ -795,12 +842,44 @@ pub fn measure_audio_loudness(
     duration_us: i64,
     params: &LoudnessParams<'_>,
 ) -> Result<LoudnessMetrics> {
+    measure_audio_loudness_cached(project, duration_us, params, None)
+}
+
+pub fn measure_audio_loudness_cached(
+    project: &Project,
+    duration_us: i64,
+    params: &LoudnessParams<'_>,
+    cache: Option<&SessionRuntime>,
+) -> Result<LoudnessMetrics> {
     let ([req_start, req_end], [src_start, src_end]) =
         resolve_range_us(project, duration_us, params.time_basis, params.range_us)?;
     let win_len_us = req_end - req_start;
     ensure!(win_len_us > 0, "計測区間は正の長さが必要です");
 
     let selected = select_scope_tracks(project, params.scope)?;
+    let selected_tracks = match &selected {
+        SelectedAudio::Tracks(tracks) => Some(tracks.as_slice()),
+        SelectedAudio::VideoAudio => None,
+    };
+    let cache_key = cache.map(|_| {
+        loudness_cache_key(
+            project,
+            duration_us,
+            selected_tracks,
+            params.time_basis,
+            [req_start, req_end],
+            [src_start, src_end],
+            params.include_short_term_series,
+            params.series_step_ms,
+            params.clipping_threshold_dbtp,
+        )
+    });
+    if let (Some(runtime), Some(key)) = (cache, cache_key.as_deref())
+        && let Some(cached) = runtime.get_loudness(key)
+    {
+        return Ok(cached);
+    }
+
     let (mut loudnorm_cmd, mixed_label) = build_audio_render_command(
         project,
         duration_us,
@@ -925,7 +1004,7 @@ pub fn measure_audio_loudness(
         None
     };
 
-    Ok(LoudnessMetrics {
+    let metrics = LoudnessMetrics {
         standard: LOUDNESS_STANDARD,
         integrated_lufs: round_n(ln.integrated_lufs, 2),
         short_term_max_lufs: round_n(short_term_max_lufs, 2),
@@ -937,7 +1016,11 @@ pub fn measure_audio_loudness(
         noise_floor_dbfs: round_n(noise_floor_dbfs, 2),
         clipping_spans,
         short_term_series,
-    })
+    };
+    if let (Some(runtime), Some(key)) = (cache, cache_key.as_deref()) {
+        runtime.put_loudness(key, &metrics);
+    }
+    Ok(metrics)
 }
 
 pub const PLAYBACK_SAMPLE_RATE: u32 = 48_000;
@@ -991,134 +1074,211 @@ pub fn analyze_waveform_and_speech(
     duration_us: i64,
     params: &WaveformParams<'_>,
 ) -> Result<WaveformAnalysis> {
+    analyze_waveform_and_speech_cached(project, duration_us, params, None, None)
+}
+
+pub fn analyze_waveform_and_speech_cached(
+    project: &Project,
+    duration_us: i64,
+    params: &WaveformParams<'_>,
+    cache: Option<&SessionRuntime>,
+    caption_index: Option<&CaptionIntervalIndex>,
+) -> Result<WaveformAnalysis> {
     let ([req_start, req_end], [src_start, src_end]) =
         resolve_range_us(project, duration_us, params.time_basis, params.range_us)?;
     let win_len_us = req_end - req_start;
     ensure!(win_len_us > 0, "解析区間は正の長さが必要です");
 
     let selected = select_scope_tracks(project, params.track_id)?;
-    let (mut cmd, mixed_label) = build_audio_render_command(
-        project,
-        duration_us,
-        &selected,
-        params.time_basis,
-        [req_start, req_end],
-        [src_start, src_end],
-    )?;
-    let graph = format!("{mixed_label}aresample=16000,pan=mono|c0=0.5*c0+0.5*c1[mono]");
-    let output = run_audio_filter_command(
-        &mut cmd,
-        &graph,
-        &[
-            "-map", "[mono]", "-f", "s16le", "-ar", "16000", "-ac", "1", "pipe:1",
-        ],
-        "PCM デコードに失敗しました",
-    )?;
-    let samples: Vec<i16> = output
-        .stdout
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|chunk| i16::from_le_bytes(*chunk))
-        .collect();
+    let selected_tracks = match &selected {
+        SelectedAudio::Tracks(tracks) => Some(tracks.as_slice()),
+        SelectedAudio::VideoAudio => None,
+    };
+    let cache_key = cache.map(|_| {
+        waveform_cache_key(
+            project,
+            duration_us,
+            selected_tracks,
+            params.time_basis,
+            [req_start, req_end],
+            [src_start, src_end],
+            params.requested_bin_ms,
+            params.silence_threshold_dbfs,
+            params.min_silence_ms,
+        )
+    });
 
-    let total_ms = (win_len_us / 1000).max(1);
-    let mut bin_ms = params.requested_bin_ms.clamp(10, 500);
-    if total_ms / bin_ms > MAX_WAVEFORM_BINS as i64 {
-        bin_ms = (total_ms + MAX_WAVEFORM_BINS as i64 - 1) / MAX_WAVEFORM_BINS as i64;
-    }
-    let samples_per_bin = ((bin_ms * 16).max(1)) as usize;
-    let mut bins = Vec::with_capacity(MAX_WAVEFORM_BINS);
-    for (idx, chunk) in samples
-        .chunks(samples_per_bin)
-        .take(MAX_WAVEFORM_BINS)
-        .enumerate()
+    let audio_data = if let (Some(runtime), Some(key)) = (cache, cache_key.as_deref())
+        && let Some(cached) = runtime.get_waveform_audio(key)
     {
-        let (rms_db, peak_db) = s16_chunk_levels(chunk);
-        bins.push(WaveformBin {
-            offset_us: req_start + idx as i64 * bin_ms * 1000,
-            rms_dbfs: round_n(rms_db, 2),
-            peak_dbfs: round_n(peak_db, 2),
-        });
-    }
+        cached
+    } else {
+        let (mut cmd, mixed_label) = build_audio_render_command(
+            project,
+            duration_us,
+            &selected,
+            params.time_basis,
+            [req_start, req_end],
+            [src_start, src_end],
+        )?;
+        let graph = format!("{mixed_label}aresample=16000,pan=mono|c0=0.5*c0+0.5*c1[mono]");
+        let output = run_audio_filter_command(
+            &mut cmd,
+            &graph,
+            &[
+                "-map", "[mono]", "-f", "s16le", "-ar", "16000", "-ac", "1", "pipe:1",
+            ],
+            "PCM デコードに失敗しました",
+        )?;
+        let samples: Vec<i16> = output
+            .stdout
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|chunk| i16::from_le_bytes(*chunk))
+            .collect();
 
-    const FRAME_MS: i64 = 10;
-    const FRAME_SAMPLES: usize = 160;
-    let frame_levels: Vec<(f64, f64)> = samples
-        .chunks(FRAME_SAMPLES)
-        .map(s16_chunk_levels)
-        .collect();
-    let min_silence_frames = (params.min_silence_ms.max(10) / FRAME_MS).max(1) as usize;
+        let total_ms = (win_len_us / 1000).max(1);
+        let mut bin_ms = params.requested_bin_ms.clamp(10, 500);
+        if total_ms / bin_ms > MAX_WAVEFORM_BINS as i64 {
+            bin_ms = (total_ms + MAX_WAVEFORM_BINS as i64 - 1) / MAX_WAVEFORM_BINS as i64;
+        }
+        let samples_per_bin = ((bin_ms * 16).max(1)) as usize;
+        let mut bins = Vec::with_capacity(MAX_WAVEFORM_BINS);
+        for (idx, chunk) in samples
+            .chunks(samples_per_bin)
+            .take(MAX_WAVEFORM_BINS)
+            .enumerate()
+        {
+            let (rms_db, peak_db) = s16_chunk_levels(chunk);
+            bins.push(WaveformBin {
+                offset_us: req_start + idx as i64 * bin_ms * 1000,
+                rms_dbfs: round_n(rms_db, 2),
+                peak_dbfs: round_n(peak_db, 2),
+            });
+        }
 
-    let mut is_silent = vec![false; frame_levels.len()];
-    let mut idx = 0;
-    while idx < frame_levels.len() {
-        if frame_levels[idx].0 < params.silence_threshold_dbfs {
-            let start = idx;
-            while idx < frame_levels.len() && frame_levels[idx].0 < params.silence_threshold_dbfs {
+        const FRAME_MS: i64 = 10;
+        const FRAME_SAMPLES: usize = 160;
+        let frame_levels: Vec<(f64, f64)> = samples
+            .chunks(FRAME_SAMPLES)
+            .map(s16_chunk_levels)
+            .collect();
+        let min_silence_frames = (params.min_silence_ms.max(10) / FRAME_MS).max(1) as usize;
+
+        let mut is_silent = vec![false; frame_levels.len()];
+        let mut idx = 0;
+        while idx < frame_levels.len() {
+            if frame_levels[idx].0 < params.silence_threshold_dbfs {
+                let start = idx;
+                while idx < frame_levels.len()
+                    && frame_levels[idx].0 < params.silence_threshold_dbfs
+                {
+                    idx += 1;
+                }
+                if idx - start >= min_silence_frames {
+                    for flag in &mut is_silent[start..idx] {
+                        *flag = true;
+                    }
+                }
+            } else {
                 idx += 1;
             }
-            if idx - start >= min_silence_frames {
-                for flag in &mut is_silent[start..idx] {
-                    *flag = true;
+        }
+
+        let mut silence_segments = Vec::new();
+        let mut speech_segments = Vec::new();
+        let mut pos = 0;
+        while pos < is_silent.len() {
+            let silent = is_silent[pos];
+            let start = pos;
+            while pos < is_silent.len() && is_silent[pos] == silent {
+                pos += 1;
+            }
+            let seg_start_us = req_start + start as i64 * FRAME_MS * 1000;
+            let seg_end_us = (req_start + pos as i64 * FRAME_MS * 1000).min(req_end);
+            if silent {
+                silence_segments.push(SilenceSegment {
+                    start_us: seg_start_us,
+                    end_us: seg_end_us,
+                });
+            } else {
+                // Trim leading/trailing sub-threshold frames inside non-silence span to pinpoint onset.
+                let active_start = (start..pos)
+                    .find(|&f| frame_levels[f].0 >= params.silence_threshold_dbfs)
+                    .unwrap_or(start);
+                let active_end = (start..pos)
+                    .rev()
+                    .find(|&f| frame_levels[f].0 >= params.silence_threshold_dbfs)
+                    .map_or(pos, |f| f + 1);
+                let peak_dbfs = (active_start..active_end)
+                    .map(|f| frame_levels[f].1)
+                    .fold(FLOOR_DB, f64::max);
+                let max_rms = (active_start..active_end)
+                    .map(|f| frame_levels[f].0)
+                    .fold(FLOOR_DB, f64::max);
+                if max_rms >= params.silence_threshold_dbfs {
+                    let onset_us = req_start + active_start as i64 * FRAME_MS * 1000;
+                    let end_us = (req_start + active_end as i64 * FRAME_MS * 1000).min(req_end);
+                    let snr = (max_rms - params.silence_threshold_dbfs).max(0.0);
+                    let confidence = (0.55 + (snr / 40.0) * 0.44).clamp(0.55, 0.99);
+                    speech_segments.push(SpeechSegment {
+                        start_us: onset_us,
+                        end_us,
+                        onset_us,
+                        peak_dbfs: round_n(peak_dbfs, 2),
+                        confidence: round_n(confidence, 2),
+                    });
                 }
             }
-        } else {
-            idx += 1;
         }
-    }
 
-    let mut silence_segments = Vec::new();
-    let mut speech_segments = Vec::new();
-    let mut pos = 0;
-    while pos < is_silent.len() {
-        let silent = is_silent[pos];
-        let start = pos;
-        while pos < is_silent.len() && is_silent[pos] == silent {
-            pos += 1;
+        let computed = CachedWaveformAudio {
+            bin_ms,
+            bins,
+            speech_segments,
+            silence_segments,
+        };
+        if let (Some(runtime), Some(key)) = (cache, cache_key.as_deref()) {
+            runtime.put_waveform_audio(key, &computed);
         }
-        let seg_start_us = req_start + start as i64 * FRAME_MS * 1000;
-        let seg_end_us = (req_start + pos as i64 * FRAME_MS * 1000).min(req_end);
-        if silent {
-            silence_segments.push(SilenceSegment {
-                start_us: seg_start_us,
-                end_us: seg_end_us,
-            });
-        } else {
-            // Trim leading/trailing sub-threshold frames inside non-silence span to pinpoint onset.
-            let active_start = (start..pos)
-                .find(|&f| frame_levels[f].0 >= params.silence_threshold_dbfs)
-                .unwrap_or(start);
-            let active_end = (start..pos)
-                .rev()
-                .find(|&f| frame_levels[f].0 >= params.silence_threshold_dbfs)
-                .map_or(pos, |f| f + 1);
-            let peak_dbfs = (active_start..active_end)
-                .map(|f| frame_levels[f].1)
-                .fold(FLOOR_DB, f64::max);
-            let max_rms = (active_start..active_end)
-                .map(|f| frame_levels[f].0)
-                .fold(FLOOR_DB, f64::max);
-            if max_rms >= params.silence_threshold_dbfs {
-                let onset_us = req_start + active_start as i64 * FRAME_MS * 1000;
-                let end_us = (req_start + active_end as i64 * FRAME_MS * 1000).min(req_end);
-                let snr = (max_rms - params.silence_threshold_dbfs).max(0.0);
-                let confidence = (0.55 + (snr / 40.0) * 0.44).clamp(0.55, 0.99);
-                speech_segments.push(SpeechSegment {
-                    start_us: onset_us,
-                    end_us,
-                    onset_us,
-                    peak_dbfs: round_n(peak_dbfs, 2),
-                    confidence: round_n(confidence, 2),
-                });
-            }
-        }
-    }
+        computed
+    };
+
+    let CachedWaveformAudio {
+        bin_ms,
+        bins,
+        speech_segments,
+        silence_segments,
+    } = audio_data;
 
     let clip = project.playback_range(duration_us);
+    let fallback_by_id: Option<HashMap<&str, usize>> =
+        if caption_index.is_none() && params.compare_subtitle_ids.len() > 4 {
+            Some(
+                project
+                    .captions
+                    .iter()
+                    .enumerate()
+                    .map(|(row, c)| (c.id.as_str(), row))
+                    .collect(),
+            )
+        } else {
+            None
+        };
     let mut subtitle_alignment = Vec::new();
     for subtitle_id in params.compare_subtitle_ids {
-        let Some(caption) = project.captions.iter().find(|c| c.id == *subtitle_id) else {
+        let caption = if let Some(index) = caption_index {
+            index
+                .row_by_id(subtitle_id)
+                .and_then(|row| project.captions.get(row))
+        } else if let Some(map) = &fallback_by_id {
+            map.get(subtitle_id.as_str())
+                .and_then(|&row| project.captions.get(row))
+        } else {
+            project.captions.iter().find(|c| c.id == *subtitle_id)
+        };
+        let Some(caption) = caption else {
             bail!("比較対象の字幕が見つかりません: {subtitle_id}");
         };
         let (tl_start, tl_end, src_sub_start, src_sub_end) = caption_times(project, clip, caption);

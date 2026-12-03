@@ -1,6 +1,238 @@
-//! Tracks subtitle intervals against the most recently presented video frame.
+//! Tracks subtitle intervals against the most recently presented video frame and indexes
+//! caption intervals for O(log N + k) point and window queries.
 
 use crate::project::Caption;
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug)]
+struct IndexedInterval {
+    row: usize,
+    start_us: i64,
+    end_us: i64,
+}
+
+/// Sorted max-end segment tree plus ID map over a project's caption slice.
+///
+/// Answers point queries (`active_rows_at`), window overlap queries (`overlapping_rows`,
+/// `overlapping_page`), and ID lookups (`row_by_id`) without linear scans.
+#[derive(Clone, Debug, Default)]
+pub struct CaptionIntervalIndex {
+    entries: Vec<IndexedInterval>,
+    max_end: Vec<i64>,
+    leaves: usize,
+    is_naturally_sorted: bool,
+    by_id: HashMap<String, usize>,
+}
+
+impl CaptionIntervalIndex {
+    pub fn build(captions: &[Caption]) -> Self {
+        let mut entries: Vec<IndexedInterval> = captions
+            .iter()
+            .enumerate()
+            .map(|(row, caption)| IndexedInterval {
+                row,
+                start_us: caption.start_us,
+                end_us: caption.end_us,
+            })
+            .collect();
+        let is_naturally_sorted = entries
+            .windows(2)
+            .all(|pair| pair[0].start_us <= pair[1].start_us);
+        if !is_naturally_sorted {
+            entries.sort_by_key(|entry| (entry.start_us, entry.row));
+        }
+        let leaves = entries.len().max(1).next_power_of_two();
+        let mut max_end = vec![i64::MIN; leaves * 2];
+        for (index, entry) in entries.iter().enumerate() {
+            max_end[leaves + index] = entry.end_us;
+        }
+        for node in (1..leaves).rev() {
+            max_end[node] = max_end[node * 2].max(max_end[node * 2 + 1]);
+        }
+        let mut by_id = HashMap::with_capacity(captions.len());
+        for (row, caption) in captions.iter().enumerate() {
+            by_id.entry(caption.id.clone()).or_insert(row);
+        }
+        Self {
+            entries,
+            max_end,
+            leaves,
+            is_naturally_sorted,
+            by_id,
+        }
+    }
+
+    pub fn row_by_id(&self, id: &str) -> Option<usize> {
+        self.by_id.get(id).copied()
+    }
+
+    /// Returns original caption row indices active at `time_us` (`start_us <= time_us < end_us`),
+    /// ordered by ascending original row index.
+    pub fn active_rows_at(&self, time_us: i64) -> Vec<usize> {
+        if self.entries.is_empty() {
+            return Vec::new();
+        }
+        let limit = self
+            .entries
+            .partition_point(|entry| entry.start_us <= time_us);
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut matched_entries = Vec::new();
+        visit_intervals(
+            &self.max_end,
+            1,
+            0..self.leaves,
+            limit,
+            time_us,
+            &mut matched_entries,
+        );
+        let mut rows: Vec<usize> = matched_entries
+            .into_iter()
+            .map(|entry_idx| self.entries[entry_idx].row)
+            .collect();
+        if !self.is_naturally_sorted {
+            rows.sort_unstable();
+        }
+        rows
+    }
+
+    /// Returns original caption row indices overlapping `[range_start, range_end)`
+    /// (`start_us < range_end && end_us > range_start`), ordered by ascending original row index.
+    pub fn overlapping_rows(&self, range_start: i64, range_end: i64) -> Vec<usize> {
+        if self.entries.is_empty() || range_start >= range_end {
+            return Vec::new();
+        }
+        let limit = self
+            .entries
+            .partition_point(|entry| entry.start_us < range_end);
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut matched_entries = Vec::new();
+        visit_intervals(
+            &self.max_end,
+            1,
+            0..self.leaves,
+            limit,
+            range_start,
+            &mut matched_entries,
+        );
+        let mut rows: Vec<usize> = matched_entries
+            .into_iter()
+            .map(|entry_idx| self.entries[entry_idx].row)
+            .collect();
+        if !self.is_naturally_sorted {
+            rows.sort_unstable();
+        }
+        rows
+    }
+
+    /// Returns `(page_rows, has_more)` for captions overlapping `[range_start, range_end)`.
+    /// When the underlying captions are sorted by `start_us` (the normal invariant), traversal
+    /// stops as soon as `offset + limit + 1` matches are found.
+    pub fn overlapping_page(
+        &self,
+        range_start: i64,
+        range_end: i64,
+        offset: usize,
+        limit: usize,
+    ) -> (Vec<usize>, bool) {
+        if self.entries.is_empty() || range_start >= range_end || limit == 0 {
+            return (Vec::new(), false);
+        }
+        let upper = self
+            .entries
+            .partition_point(|entry| entry.start_us < range_end);
+        if upper == 0 {
+            return (Vec::new(), false);
+        }
+        if !self.is_naturally_sorted {
+            let all = self.overlapping_rows(range_start, range_end);
+            let total = all.len();
+            let page_end = offset.saturating_add(limit).min(total);
+            let page = if offset < total {
+                all[offset..page_end].to_vec()
+            } else {
+                Vec::new()
+            };
+            return (page, page_end < total);
+        }
+        let mut page = Vec::with_capacity(limit.min(upper));
+        let mut seen = 0usize;
+        let mut has_more = false;
+        visit_intervals_paged(
+            &self.max_end,
+            1,
+            0..self.leaves,
+            upper,
+            range_start,
+            offset,
+            limit,
+            &mut seen,
+            &mut page,
+            &mut has_more,
+        );
+        (page, has_more)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn visit_intervals_paged(
+    max_end: &[i64],
+    node: usize,
+    rows: std::ops::Range<usize>,
+    limit_idx: usize,
+    range_start: i64,
+    offset: usize,
+    page_limit: usize,
+    seen: &mut usize,
+    page: &mut Vec<usize>,
+    has_more: &mut bool,
+) {
+    if *has_more || rows.start >= limit_idx || max_end[node] <= range_start {
+        return;
+    }
+    if rows.len() == 1 {
+        if *seen < offset {
+            *seen += 1;
+        } else if page.len() < page_limit {
+            page.push(rows.start);
+            *seen += 1;
+        } else {
+            *has_more = true;
+        }
+        return;
+    }
+
+    let middle = rows.start + rows.len() / 2;
+    visit_intervals_paged(
+        max_end,
+        node * 2,
+        rows.start..middle,
+        limit_idx,
+        range_start,
+        offset,
+        page_limit,
+        seen,
+        page,
+        has_more,
+    );
+    if !*has_more {
+        visit_intervals_paged(
+            max_end,
+            node * 2 + 1,
+            middle..rows.end,
+            limit_idx,
+            range_start,
+            offset,
+            page_limit,
+            seen,
+            page,
+            has_more,
+        );
+    }
+}
 
 #[derive(Default)]
 pub struct CaptionOverlay {
@@ -154,5 +386,46 @@ mod tests {
         assert_eq!(overlay.rebuild(&[cue(0, 20_000, "", "new")]), "new");
         overlay.clear_frame();
         assert_eq!(overlay.rebuild(&[cue(0, 20_000, "", "new")]), "");
+    }
+
+    #[test]
+    fn interval_index_handles_10k_cues_paging_long_spans_and_unsorted_inputs() {
+        let mut cues = Vec::with_capacity(10_001);
+        cues.push(cue(0, 5_000_000, "A", "long"));
+        for i in 0..10_000i64 {
+            cues.push(cue(i * 1_000, i * 1_000 + 800, "B", &format!("c{i}")));
+        }
+        let index = CaptionIntervalIndex::build(&cues);
+        assert_eq!(index.row_by_id("0:5000000:long"), Some(0));
+        assert_eq!(index.row_by_id("9999000:9999800:c9999"), Some(10_000));
+        assert_eq!(index.row_by_id("missing"), None);
+
+        // Long span (row 0) must still appear in windows deep into the timeline.
+        let active = index.active_rows_at(4_000_500);
+        assert_eq!(active, vec![0, 4_001]);
+
+        // Paged window over the full 10k captions returns exact slice and has_more.
+        let (page0, more0) = index.overlapping_page(0, 20_000_000, 0, 50);
+        assert_eq!(page0.len(), 50);
+        assert_eq!(page0[0], 0);
+        assert_eq!(page0[49], 49);
+        assert!(more0);
+
+        let (tail, more_tail) = index.overlapping_page(9_990_000, 10_000_000, 0, 50);
+        assert_eq!(tail, (9_991..=10_000).collect::<Vec<_>>());
+        assert!(!more_tail);
+
+        // Unsorted input still preserves original row ordering on queries.
+        let unsorted = [
+            cue(500, 600, "", "late"),
+            cue(100, 700, "", "early-long"),
+            cue(200, 300, "", "mid"),
+        ];
+        let unsorted_idx = CaptionIntervalIndex::build(&unsorted);
+        assert_eq!(unsorted_idx.active_rows_at(550), vec![0, 1]);
+        assert_eq!(
+            unsorted_idx.overlapping_page(0, 1_000, 1, 2),
+            (vec![1, 2], false)
+        );
     }
 }

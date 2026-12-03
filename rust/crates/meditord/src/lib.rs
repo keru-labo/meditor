@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cache;
 pub(crate) mod jobs;
 pub mod media;
 pub(crate) mod ops;
@@ -14,6 +15,7 @@ pub mod tools;
 #[cfg(not(unix))]
 use crate::rpc::UNSUPPORTED_TRANSPORT_ERROR;
 use crate::{
+    cache::SessionRuntime,
     media::{VideoProbeInfo, probe_video_info},
     rpc::{
         INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, JSONRPC_VERSION, METHOD_NOT_FOUND,
@@ -59,6 +61,7 @@ pub struct LoadedDaemonSession {
     pub video_info: VideoProbeInfo,
     pub policy: DataDisclosurePolicy,
     pub session: EditingSession,
+    pub runtime: SessionRuntime,
 }
 
 impl LoadedDaemonSession {
@@ -75,22 +78,25 @@ impl LoadedDaemonSession {
         let project_id = project_id_override
             .filter(|id| !id.trim().is_empty())
             .unwrap_or_else(|| derive_project_id(&project_path));
+        let runtime = SessionRuntime::for_project_path(&project_path);
         Ok(Self {
             project_id,
             project_path,
             video_info,
             policy,
             session,
+            runtime,
         })
     }
 
     pub fn handle_mcp_tool_call(&mut self, name: &str, args: &Value) -> ToolCallOutput {
         let mut mcp = McpProposalService::new(&mut self.session);
-        tools::dispatch_tool(
+        tools::dispatch_tool_with_runtime(
             &self.project_id,
             &self.video_info,
             self.policy,
             &mut mcp,
+            Some(&mut self.runtime),
             name,
             args,
         )
