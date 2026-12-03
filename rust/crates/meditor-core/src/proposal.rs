@@ -9,8 +9,8 @@ use crate::{
         RollbackPolicy,
     },
     project::{
-        AudioClip, Caption, ClipRange, ProcessingGraph, Project, Track, VideoCanvas, VideoClip,
-        VideoTrack,
+        AudioClip, Caption, ClipRange, ProcessingGraph, Project, ProxyMetadata, Track, VideoCanvas,
+        VideoClip, VideoTrack,
     },
     sha256::sha256_prefixed,
     subtitle_style::{SubtitleStyle, SubtitleStylePatch},
@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
+    path::PathBuf,
 };
 
 /// Project-level disclosure controls enforced by the MCP layer (DESIGN.md R6).
@@ -454,9 +455,11 @@ pub struct EditingSession {
     pub(crate) revision: Revision,
     pub(crate) proposals: Vec<Proposal>,
     pub(crate) annotations: Vec<Annotation>,
+    pub(crate) local_transcriptions: BTreeMap<String, Vec<Caption>>,
     next_proposal_seq: u64,
     next_annotation_seq: u64,
     next_evidence_seq: u64,
+    next_job_seq: u64,
 }
 
 impl EditingSession {
@@ -476,9 +479,11 @@ impl EditingSession {
             },
             proposals: Vec::new(),
             annotations: Vec::new(),
+            local_transcriptions: BTreeMap::new(),
             next_proposal_seq: 0,
             next_annotation_seq: 0,
             next_evidence_seq: 0,
+            next_job_seq: 0,
         }
     }
 
@@ -531,6 +536,11 @@ impl EditingSession {
     pub(crate) fn allocate_evidence_id(&mut self) -> EvidenceId {
         self.next_evidence_seq += 1;
         EvidenceId(format!("ev_{:03}", self.next_evidence_seq))
+    }
+
+    pub(crate) fn allocate_job_id(&mut self) -> String {
+        self.next_job_seq += 1;
+        format!("job_{:03}", self.next_job_seq)
     }
 
     pub(crate) fn check_freshness(
@@ -637,6 +647,7 @@ impl<'a> McpProposalService<'a> {
         "update_proposal",
         "discard_proposal",
         "propose_rollback",
+        "run_local_media_job",
         "verify_proposal",
         "compare_proposal_frames",
         "submit_proposal_for_review",
@@ -673,6 +684,29 @@ impl<'a> McpProposalService<'a> {
 
     pub fn history_entries(&self) -> &[HistoryEntry] {
         self.session.history().entries()
+    }
+
+    pub fn allocate_job_id(&mut self) -> String {
+        self.session.allocate_job_id()
+    }
+
+    pub fn record_proxy(&mut self, proxy_path: PathBuf, metadata: ProxyMetadata) {
+        self.session.project.proxy = proxy_path;
+        self.session.project.proxy_metadata = Some(metadata);
+    }
+
+    pub fn record_local_transcription(&mut self, result_id: String, utterances: Vec<Caption>) {
+        self.session
+            .local_transcriptions
+            .insert(result_id, utterances);
+    }
+
+    pub fn latest_local_transcription(&self) -> Option<&[Caption]> {
+        self.session
+            .local_transcriptions
+            .values()
+            .next_back()
+            .map(Vec::as_slice)
     }
 
     pub fn resolve_project(

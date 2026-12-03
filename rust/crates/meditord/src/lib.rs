@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub(crate) mod jobs;
 pub mod media;
 pub(crate) mod ops;
 pub mod rpc;

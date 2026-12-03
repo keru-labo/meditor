@@ -4,6 +4,7 @@
 //! accept or reject a proposal at compile time.
 
 use crate::{
+    jobs::handle_run_local_media_job,
     media::{
         self, CompareFramesParams, FrameInspectParams, ImageFormat, LOUDNESS_STANDARD,
         LoudnessParams, TimeBasis, VideoProbeInfo, WaveformParams,
@@ -362,6 +363,28 @@ pub fn tool_definitions() -> Vec<Value> {
             }),
         ),
         tool_def(
+            "run_local_media_job",
+            "Run local transcription (reusing whisper-cli) or proxy generation on the local machine; reports UNSUPPORTED for separate_audio when no separation backend is available.",
+            json!({
+                "type": "object",
+                "required": ["job_kind"],
+                "properties": {
+                    "project_id": { "type": "string" },
+                    "base_revision": { "type": "integer", "minimum": 1 },
+                    "job_kind": { "type": "string", "enum": ["transcribe", "generate_proxy", "separate_audio"] },
+                    "target_track_id": { "type": "string" },
+                    "time_basis": { "type": "string", "enum": ["timeline", "source"], "default": "timeline" },
+                    "range_us": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 },
+                    "overlap_policy": { "type": "string", "enum": ["ask", "keep_edited_subtitles", "replace_all"], "default": "ask" },
+                    "engine_path": { "type": "string" },
+                    "model_path": { "type": "string" },
+                    "width": { "type": "integer", "minimum": 160, "maximum": 1920, "default": 640 },
+                    "crf": { "type": "integer", "minimum": 14, "maximum": 40, "default": 28 },
+                    "output_path": { "type": "string" }
+                }
+            }),
+        ),
+        tool_def(
             "verify_proposal",
             "Re-measure a staged proposal against the committed revision using real FFmpeg rendering and attach verification evidence.",
             json!({
@@ -475,6 +498,7 @@ pub fn dispatch_tool(
         "update_proposal" => handle_update_proposal(mcp, args),
         "discard_proposal" => handle_discard_proposal(mcp, args),
         "propose_rollback" => handle_propose_rollback(mcp, args),
+        "run_local_media_job" => handle_run_local_media_job(mcp, args),
         "verify_proposal" => handle_verify_proposal(policy, mcp, args),
         "compare_proposal_frames" => handle_compare_proposal_frames(policy, mcp, args),
         "submit_proposal_for_review" => handle_submit_proposal_for_review(mcp, args),
@@ -557,7 +581,7 @@ fn parse_time_basis(args: &Value) -> Result<TimeBasis, ToolError> {
     }
 }
 
-fn parse_range_us(args: &Value, field: &str) -> Result<Option<[i64; 2]>, ToolError> {
+pub(crate) fn parse_range_us(args: &Value, field: &str) -> Result<Option<[i64; 2]>, ToolError> {
     let Some(val) = args.get(field) else {
         return Ok(None);
     };
