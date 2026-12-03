@@ -628,7 +628,7 @@ impl<T: DaemonTransport> DaemonClient<T> {
                 "width": width,
                 "format": "jpeg",
                 "quality": 78,
-                "render_subtitles": false,
+                "render_subtitles": true,
                 "layout": "single",
             }),
         )?;
@@ -903,5 +903,31 @@ mod tests {
         assert_eq!(window.revision, 3);
         assert_eq!(window.subtitles.len(), 2);
         assert_eq!(window.subtitles[1].id, "sub_02");
+    }
+
+    #[test]
+    fn preview_frames_are_requested_with_daemon_rendered_subtitles() {
+        let transport = MockTransport::new(|method, params| {
+            assert_eq!(method, "mcp.tools.call");
+            assert_eq!(params["name"], "inspect_video_frame");
+            assert_eq!(
+                params["arguments"]["render_subtitles"], true,
+                "the preview must not draw subtitles with its own rasterizer"
+            );
+            Ok(RpcResponse::ok(
+                json!(1),
+                json!({
+                    "isError": false,
+                    "content": [
+                        { "type": "image", "mimeType": "image/jpeg", "data": "AAAA" },
+                        { "type": "text", "text": json!({ "revision": 1, "frames": [] }).to_string() }
+                    ]
+                }),
+            ))
+        });
+        let fetched = DaemonClient::new(transport)
+            .inspect_video_frame(&TargetSpec::Committed, 0, 640)
+            .unwrap();
+        assert_eq!(fetched.meta.revision, 1);
     }
 }

@@ -2761,6 +2761,7 @@ dependencies = [
  "anyhow",
  "base64",
  "hound",
+ "image",
  "meditor-core",
  "regex",
  "serde",
