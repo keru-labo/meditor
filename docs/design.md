@@ -4,11 +4,9 @@
 
 ## Rust と Slint
 
-エディターは Rust、UI は Slint と winit で実装する。採用と切り替えの記録は [ADR 0001](adr/0001-rust-windows-editor.md) と [ADR 0002](adr/0002-rust-editor-cutover.md) にある。
+エディターは Rust、UI は Slint と winit で実装する。
 
 Slint の仮想化した字幕一覧が表示行を取得する。編集欄で字幕を変更すると対象の1行だけを更新する。日本語 IME の変換、確定、候補位置は Windows 実機で確認する。タイムラインはシーク用のトラックと素材区間入力を持つ。動画は共有 RGB バッファから Slint に提示する。D3D11 のネイティブプレビュー領域との統合は今後の検証項目。
-
-AI 編集の接続方式は [ADR 0003](adr/0003-codex-app-server.md) を参照。
 
 ## プロジェクト形式
 
