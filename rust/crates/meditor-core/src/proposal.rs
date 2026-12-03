@@ -5,12 +5,18 @@
 
 use crate::{
     history::{Edit, EditHistory, EditTarget},
-    project::{Caption, ClipRange, Project, Track},
+    project::{
+        AudioClip, Caption, ClipRange, ProcessingGraph, Project, Track, VideoCanvas, VideoClip,
+        VideoTrack,
+    },
     sha256::sha256_prefixed,
-    subtitle_style::SubtitleStyle,
+    subtitle_style::{SubtitleStyle, SubtitleStylePatch},
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fmt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
 /// Project-level disclosure controls enforced by the MCP layer (DESIGN.md R6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,6 +165,15 @@ struct CanonicalProjectState<'a> {
     subtitle_style: &'a SubtitleStyle,
     captions: &'a [Caption],
     audio: &'a [Track],
+    video_tracks: &'a [VideoTrack],
+    video_clips: &'a [VideoClip],
+    audio_clips: &'a [AudioClip],
+    muted_audio_tracks: &'a BTreeSet<String>,
+    canvas: &'a VideoCanvas,
+    processing_graph: &'a ProcessingGraph,
+    project_subtitle_style_patch: &'a SubtitleStylePatch,
+    speaker_subtitle_styles: &'a BTreeMap<String, SubtitleStylePatch>,
+    subtitle_style_overrides: &'a BTreeMap<String, SubtitleStylePatch>,
 }
 
 /// Excludes saved history archive and media paths.
@@ -169,6 +184,15 @@ pub fn compute_state_digest(project: &Project) -> StateDigest {
         subtitle_style: &project.subtitle_style,
         captions: &project.captions,
         audio: &project.audio,
+        video_tracks: &project.video_tracks,
+        video_clips: &project.video_clips,
+        audio_clips: &project.audio_clips,
+        muted_audio_tracks: &project.muted_audio_tracks,
+        canvas: &project.canvas,
+        processing_graph: &project.processing_graph,
+        project_subtitle_style_patch: &project.project_subtitle_style_patch,
+        speaker_subtitle_styles: &project.speaker_subtitle_styles,
+        subtitle_style_overrides: &project.subtitle_style_overrides,
     };
     let encoded = serde_json::to_vec(&view).expect("canonical project state serializes");
     StateDigest(sha256_prefixed(&encoded))

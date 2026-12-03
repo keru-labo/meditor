@@ -61,7 +61,7 @@ fn existing_project_with_10_000_captions_roundtrips_one_edit_and_clip() -> anyho
     assert_eq!(saved.captions[9999].text, "最後の字幕を編集");
     assert_eq!(saved.audio, original.audio);
     let json: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
-    assert_eq!(json["version"], 2);
+    assert_eq!(json["version"], 3);
     assert!(json.get("captions_use_source_time").is_none());
     assert_eq!(json["video"], "元動画.mp4");
     assert_eq!(json["audio"][1]["path"], "話者.wav");
@@ -139,7 +139,7 @@ fn malformed_and_unsupported_project_versions_are_rejected() -> anyhow::Result<(
     let path = directory.path().join("project.json");
     for input in [
         "\"not an object\"",
-        r#"{"version":3,"video":"video.mp4","audio":[],"captions":[]}"#,
+        r#"{"version":4,"video":"video.mp4","audio":[],"captions":[]}"#,
         r#"{"version":2,"video":"video.mp4","audio":[],"captions":[]}"#,
         r#"{"version":1,"video":"","audio":[],"captions":[]}"#,
         r#"{"version":1,"video":"video.mp4","audio":[{"path":"game.wav","name":"game","gain":5}],"captions":[]}"#,

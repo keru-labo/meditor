@@ -255,7 +255,7 @@ fn saved_undo_and_redo_survive_reopening_v1_and_v2() -> Result<()> {
 
     project.save_with_history(&path, &history)?;
     let saved: Value = serde_json::from_slice(&fs::read(&path)?)?;
-    assert_eq!(saved["version"], 1);
+    assert_eq!(saved["version"], 3);
     assert_eq!(saved["video"], "recording.mp4");
 
     let mut reopened = Project::load(&path)?;
@@ -271,7 +271,7 @@ fn saved_undo_and_redo_survive_reopening_v1_and_v2() -> Result<()> {
     reopened.save_with_history(&path, &history)?;
 
     let saved: Value = serde_json::from_slice(&fs::read(&path)?)?;
-    assert_eq!(saved["version"], 2);
+    assert_eq!(saved["version"], 3);
     let mut reopened = Project::load(&path)?;
     let mut history = reopened.take_edit_history(DURATION)?;
     assert!(matches!(

@@ -80,7 +80,7 @@ const ROUND_CONSTANTS: [u32; 64] = [
     0xc671_78f2,
 ];
 
-pub(crate) fn sha256_prefixed(input: &[u8]) -> String {
+pub fn sha256_prefixed(input: &[u8]) -> String {
     let digest = sha256(input);
     let mut output = String::with_capacity("sha256:".len() + 64);
     output.push_str("sha256:");
@@ -88,6 +88,11 @@ pub(crate) fn sha256_prefixed(input: &[u8]) -> String {
         let _ = write!(output, "{byte:02x}");
     }
     output
+}
+
+pub fn sha256_file(path: &std::path::Path) -> anyhow::Result<String> {
+    let bytes = std::fs::read(path)?;
+    Ok(sha256_prefixed(&bytes))
 }
 
 fn sha256(input: &[u8]) -> [u8; 32] {
