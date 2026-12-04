@@ -1,0 +1,156 @@
+name: meditor media backends
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: media-backends-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Rust media backend tests on Linux
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: '1'
+    steps:
+      - name: Install test dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git bzip2 build-essential pkg-config libclang-dev libfontconfig-dev libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libsdl2-dev ffmpeg xvfb xauth libxkbcommon-x11-0 fonts-noto-cjk python3 python3-venv
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: '1.100.0'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+          cache-on-failure: true
+      - name: Prepare pinned sherpa-onnx assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          sherpa="$RUNNER_TEMP/sherpa"
+          mkdir -p "$sherpa"
+          base="https://github.com/k2-fsa/sherpa-onnx/releases/download"
+          fetch() {
+            local url="$1" file="$2" expected="$3"
+            curl --fail --location --retry 3 --output "$sherpa/$file" "$url"
+            printf '%s  %s\n' "$expected" "$sherpa/$file" | sha256sum -c -
+          }
+          fetch "$base/v2.0.3/sherpa-onnx-v2.0.3-linux-x64-shared-no-tts.tar.bz2" \
+            sherpa-onnx-v2.0.3-linux-x64-shared-no-tts.tar.bz2 \
+            c16987540bc90cd10bab271023b2dcfb0864892b5af74cb1c9a9c7f1c4efe3af
+          fetch "$base/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2" \
+            sherpa-onnx-pyannote-segmentation-3-0.tar.bz2 \
+            24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488
+          fetch "$base/source-separation-models/sherpa-onnx-spleeter-2stems-fp16.tar.bz2" \
+            sherpa-onnx-spleeter-2stems-fp16.tar.bz2 \
+            d54561979bd2e08a51e7dbd99ac36bb47564e089eefd403636dbca93e811bba2
+          fetch "$base/speaker-recongition-models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx" \
+            3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx \
+            f1ee61be04000b50392a63442e5dd9feaea7e81dddd494d3647cf1c3d88a1498
+          fetch "$base/speaker-segmentation-models/0-four-speakers-zh.wav" \
+            0-four-speakers-zh.wav \
+            bedf036caed208386c67b4ef4b11f83d74dd0d420b102163a1c33cd09cde7010
+          fetch "$base/source-separation-models/audio_example.wav" \
+            audio_example.wav \
+            5e66999e4f136b376227d790e12e2ede769844c656a286e841a0e9816a19f61a
+          tar -xjf "$sherpa/sherpa-onnx-v2.0.3-linux-x64-shared-no-tts.tar.bz2" -C "$sherpa"
+          tar -xjf "$sherpa/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2" -C "$sherpa"
+          tar -xjf "$sherpa/sherpa-onnx-spleeter-2stems-fp16.tar.bz2" -C "$sherpa"
+          cat <<EOF >> "$GITHUB_ENV"
+          MEDITOR_TEST_DIARIZE_CLI=$sherpa/sherpa-onnx-v2.0.3-linux-x64-shared-no-tts/bin/sherpa-onnx-offline-speaker-diarization
+          MEDITOR_TEST_SEPARATION_CLI=$sherpa/sherpa-onnx-v2.0.3-linux-x64-shared-no-tts/bin/sherpa-onnx-offline-source-separation
+          MEDITOR_TEST_SEGMENTATION_MODEL=$sherpa/sherpa-onnx-pyannote-segmentation-3-0/model.onnx
+          MEDITOR_TEST_EMBEDDING_MODEL=$sherpa/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx
+          MEDITOR_TEST_SPLEETER_VOCALS=$sherpa/sherpa-onnx-spleeter-2stems-fp16/vocals.fp16.onnx
+          MEDITOR_TEST_SPLEETER_ACCOMPANIMENT=$sherpa/sherpa-onnx-spleeter-2stems-fp16/accompaniment.fp16.onnx
+          MEDITOR_TEST_DIARIZATION_WAV=$sherpa/0-four-speakers-zh.wav
+          MEDITOR_TEST_SEPARATION_WAV=$sherpa/audio_example.wav
+          EOF
+      - name: Run real-engine media backend tests
+        run: cargo test --manifest-path rust/Cargo.toml --locked --release -p meditor-mcp --test media_backends_real -- --ignored --nocapture
+
+  windows:
+    name: Windows media backend tests
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: '1.100.0'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+          cache-on-failure: true
+      - name: Prepare pinned FFmpeg SDK
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'ffmpeg-sdk.7z'
+          $sdk = Join-Path $env:RUNNER_TEMP 'ffmpeg-9.1-full_build-shared'
+          $url = 'https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-full_build-shared.7z'
+          $expected = '6bc6f09cd4379ed914489728044c1e0115861a9d47f7a1c07d71b8bec02708d7'
+          curl.exe --fail --location --retry 3 --output $archive $url
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expected) {
+            throw "FFmpeg SDK hash mismatch"
+          }
+          & "$env:ProgramFiles/7-Zip/7z.exe" x -y "-o$env:RUNNER_TEMP" $archive
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "FFMPEG_DIR=$sdk" >> $env:GITHUB_ENV
+          (Join-Path $sdk 'bin') >> $env:GITHUB_PATH
+      - name: Prepare pinned sherpa-onnx assets
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sherpa = Join-Path $env:RUNNER_TEMP 'sherpa'
+          New-Item -ItemType Directory -Path $sherpa -Force | Out-Null
+          $base = 'https://github.com/k2-fsa/sherpa-onnx/releases/download'
+          $assets = @(
+            @{ Url = "$base/v2.0.3/sherpa-onnx-v2.0.3-win-x64-shared-MD-Release.tar.bz2"; File = 'sherpa-onnx-v2.0.3-win-x64-shared-MD-Release.tar.bz2'; Sha256 = 'dd1eea0b1f88733aefebd8397412b7f17d00fa1d44140f4c69d11f060c0156d5'; Archive = $true }
+            @{ Url = "$base/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2"; File = 'sherpa-onnx-pyannote-segmentation-3-0.tar.bz2'; Sha256 = '24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488'; Archive = $true }
+            @{ Url = "$base/source-separation-models/sherpa-onnx-spleeter-2stems-fp16.tar.bz2"; File = 'sherpa-onnx-spleeter-2stems-fp16.tar.bz2'; Sha256 = 'd54561979bd2e08a51e7dbd99ac36bb47564e089eefd403636dbca93e811bba2'; Archive = $true }
+            @{ Url = "$base/speaker-recongition-models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"; File = '3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx'; Sha256 = 'f1ee61be04000b50392a63442e5dd9feaea7e81dddd494d3647cf1c3d88a1498'; Archive = $false }
+            @{ Url = "$base/speaker-segmentation-models/0-four-speakers-zh.wav"; File = '0-four-speakers-zh.wav'; Sha256 = 'bedf036caed208386c67b4ef4b11f83d74dd0d420b102163a1c33cd09cde7010'; Archive = $false }
+            @{ Url = "$base/source-separation-models/audio_example.wav"; File = 'audio_example.wav'; Sha256 = '5e66999e4f136b376227d790e12e2ede769844c656a286e841a0e9816a19f61a'; Archive = $false }
+          )
+          $sevenZip = Join-Path $env:ProgramFiles '7-Zip/7z.exe'
+          foreach ($asset in $assets) {
+            $dst = Join-Path $sherpa $asset.File
+            curl.exe --fail --location --retry 3 --output $dst $asset.Url
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $actual = (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash
+            if ($actual -ne $asset.Sha256) {
+              throw "SHA256 mismatch for $($asset.File): expected $($asset.Sha256), got $actual"
+            }
+            if ($asset.Archive) {
+              $tar = Join-Path $sherpa ($asset.File -replace '\.bz2$', '')
+              & $sevenZip x -y "-o$sherpa" $dst
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              & $sevenZip x -y "-o$sherpa" $tar
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              Remove-Item -LiteralPath $tar
+            }
+          }
+          $binDir = Join-Path $sherpa 'sherpa-onnx-v2.0.3-win-x64-shared-MD-Release\bin'
+          "MEDITOR_TEST_DIARIZE_CLI=$(Join-Path $binDir 'sherpa-onnx-offline-speaker-diarization.exe')" >> $env:GITHUB_ENV
+          "MEDITOR_TEST_SEPARATION_CLI=$(Join-Path $binDir 'sherpa-onnx-offline-source-separation.exe')" >> $env:GITHUB_ENV
+          "MEDITOR_TEST_SEGMENTATION_MODEL=$(Join-Path $sherpa 'sherpa-onnx-pyannote-segmentation-3-0\model.onnx')" >> $env:GITHUB_ENV
+          "MEDITOR_TEST_EMBEDDING_MODEL=$(Join-Path $sherpa '3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx')" >> $env:GITHUB_ENV
+          "MEDITOR_TEST_SPLEETER_VOCALS=$(Join-Path $sherpa 'sherpa-onnx-spleeter-2stems-fp16\vocals.fp16.onnx')" >> $env:GITHUB_ENV
+          "MEDITOR_TEST_SPLEETER_ACCOMPANIMENT=$(Join-Path $sherpa 'sherpa-onnx-spleeter-2stems-fp16\accompaniment.fp16.onnx')" >> $env:GITHUB_ENV
+          "MEDITOR_TEST_DIARIZATION_WAV=$(Join-Path $sherpa '0-four-speakers-zh.wav')" >> $env:GITHUB_ENV
+          "MEDITOR_TEST_SEPARATION_WAV=$(Join-Path $sherpa 'audio_example.wav')" >> $env:GITHUB_ENV
+      - name: Run real-engine media backend tests
+        run: |
+          cargo test --manifest-path rust/Cargo.toml --locked --release -p meditor-mcp --test media_backends_real -- --ignored --nocapture
+          exit $LASTEXITCODE

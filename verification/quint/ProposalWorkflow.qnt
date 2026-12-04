@@ -645,7 +645,7 @@ module ProposalWorkflow {
         and state.committed == initialDoc
     )
 
-  // BDD: mcp-editing.feature:98
+  // BDD: mcp-editing.feature:97
   run localMediaJobsStayLocalTest = init
     .then(runLocalMediaJob("transcription"))
     .then(runLocalMediaJob("speaker-identification"))
@@ -656,14 +656,14 @@ module ProposalWorkflow {
         and state.externalPayload == Set()
     )
 
-  // BDD: mcp-editing.feature:104
+  // BDD: mcp-editing.feature:103
   run legacyV1V2AutoMigrationTest = init
     .then(migrateLegacyProject(1))
     .expect(state.formatVersion == 3)
     .then(migrateLegacyProject(2))
     .expect(state.formatVersion == 3 and state.revision == 1)
 
-  // BDD: mcp-editing.feature:110
+  // BDD: mcp-editing.feature:109
   run multiClipRippleDeleteTest = init
     .then(proposeEdits(
       1,
@@ -682,7 +682,7 @@ module ProposalWorkflow {
         and state.history.length() == 1
     )
 
-  // BDD: mcp-editing.feature:116
+  // BDD: mcp-editing.feature:115
   run dependencyAwareRollbackTest = init
     .then(humanDirectEdit({ ...state.committed, clips: ["clip_a"] }, "add-clip"))
     .then(humanDirectEdit({ ...state.committed, clips: ["clip_a_trimmed"] }, "trim-clip"))
@@ -700,7 +700,7 @@ module ProposalWorkflow {
         and state.rollbackOfRevision == 3
     )
 
-  // BDD: mcp-editing.feature:123
+  // BDD: mcp-editing.feature:122
   run localTranscribeConflictAndUnsupportedSeparationTest = init
     .then(runLocalTranscribeJob("ask", true))
     .expect(state.lastLocalJobStatus == "needs_conflict_resolution")
@@ -709,7 +709,7 @@ module ProposalWorkflow {
     .then(requestUnsupportedAudioSeparation)
     .expect(state.lastError == Unsupported and state.lastLocalJobStatus == "unsupported")
 
-  // BDD: mcp-editing.feature:130
+  // BDD: mcp-editing.feature:129
   run exportCommittedApprovalFlowTest = init
     .then(proposeEdits(1, state.digest, { ...state.committed, subtitleText: "boss-start" }, Set(), true))
     .then(requestExport(true, 1))
