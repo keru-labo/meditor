@@ -18,6 +18,9 @@ serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = { version = "=1.0.154", features = ["raw_value"] }
 slint = { version = "=1.15.1", default-features = false, features = ["backend-winit", "renderer-software", "compat-1-2", "accessibility"] }
 
+[target.'cfg(windows)'.dependencies]
+cpal = "=0.18.2"
+
 [build-dependencies]
 slint-build = "=1.15.1"
 

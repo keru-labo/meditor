@@ -39,3 +39,10 @@ MCP ツールは知覚、操作、確認の 3 群に分ける。AI エージェ�
 - プロジェクト形式を version 3 へ拡張し、複数クリップ・複数トラック・映像キャンバス・処理グラフ（FFmpeg ノードと接続）・継承解決付き字幕スタイル（プロジェクト既定→話者別→字幕個別）を扱う。既存の v1/v2 プロジェクトは読込時に v3 モデルへ自動マイグレーションし、保存時は原子的置換で v3 を書き出す。
 - MCP 公開ツール（`EXPOSED_TOOLS`）は DESIGN §2 の全 17 件（Phase 1 の 14 件に加え `propose_rollback`、`run_local_media_job`、`request_export`）とする。提案承認（`accept`）および書き出し承認（`human.approve_export`）は引き続きチェック用 UI 専用の人間境界に限定し、MCP には公開しない。
 - `run_local_media_job` はローカル PC 内で `transcribe`（編集済み字幕との衝突検出付き）および `generate_proxy`（素材ハッシュ・パラメータ・PTS 原点記録）を実行する。音声分離（`separate_audio`）はローカル分離バックエンドが未実装のため、結果を偽装せず構造化エラー `UNSUPPORTED` を返す。
+
+## Phase 4 旧経路廃止・品質仕上げ
+
+- 旧全部入り Slint エディタ（`meditor-playback`）、Codex App Server 接続、内蔵チャット、および旧 GUI 画面証跡生成経路を廃止し、ワークスペースを `meditor-core`・`meditord`・`meditor-mcp`・`meditor-ui` の 4 クレート構成へ整理した。
+- `meditor-ui` プレビューから Slint の独自字幕描画を除去し、プレビュー（JPEG）・知覚（`inspect_video_frame`）・MP4 書き出しの 3 経路すべてを FFmpeg/libass（`caption_script_for_project`）へ統一した。
+- 字幕 10,000 件・複数音声トラックの長尺プロジェクトに向けて、ソート済み区間索引（`CaptionIntervalIndex`）と `<project_dir>/.meditor-session/cache/` の計測キャッシュを導入した。
+- Windows 向けに D3D11VA デコード（ソフトウェアフォールバック付き）と `meditor-ui` の WASAPI 音声出力（`ui.render_audio_window` 内部 RPC 経由）を `cfg(windows)` で実装した。Linux 検証環境では `x86_64-pc-windows-gnu` のコンパイル・clippy 確認のみ実施しており、Windows 実機での実行動作は未検証である。

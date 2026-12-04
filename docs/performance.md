@@ -2,12 +2,7 @@
 
 ## フィクスチャ
 
-FFmpeg CLI（libx264 エンコーダー付き）を PATH に置きます。字幕10,000件、60秒の 720p / 30fps の元動画、480px 幅・GOP 6 のプロキシ、ゲーム音と話者相当の音声2本を生成します。音声は周波数の異なる合成音です。
-
-```powershell
-cargo run --manifest-path rust/Cargo.toml --locked --release --bin meditor-fixture -- artifacts/fixture
-cargo run --manifest-path rust/Cargo.toml --locked --release --bin meditor -- artifacts/fixture/fixture.json
-```
+FFmpeg CLI（libx264 エンコーダー付き）を PATH に置きます。字幕10,000件・複数音声トラックの応答性は、`meditord` の長尺性能テスト（`cargo test --manifest-path rust/Cargo.toml --locked --release -p meditord`）で自動検証します。旧 GUI 向けの `meditor-fixture` バイナリは Phase 4 で廃止しました。
 
 実況素材を使うときは、初回の比較をゼロ始まりの CFR 動画にそろえ、元動画からプロキシを作ります。フレームレートを変更せず、同じ映像区間で生成します。
 

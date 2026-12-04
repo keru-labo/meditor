@@ -1,6 +1,6 @@
 import Lean
 
-/- A model of the GUI-thread controller in rust/src/lib.rs. -/
+/- A model of the GUI-thread controller in rust/crates/meditor-core/src/lib.rs. -/
 namespace Meditor.SeekController
 
 inductive Mode where

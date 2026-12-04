@@ -1,7 +1,7 @@
 use anyhow::{Result, ensure};
-use meditor_playback::{
+use meditor_core::{
     project::import_srt,
-    transcription::{TranscriptionCancellation, transcribe_with_cancellation},
+    transcription::{TranscriptionCancellation, transcribe, transcribe_with_cancellation},
 };
 use std::{
     env, fs,
@@ -57,21 +57,10 @@ fn local_srt_roundtrip_and_failures() -> Result<()> {
     let run = |model: &str, output: &str| {
         let model = root.join(model);
         fs::write(&model, b"mock model")?;
-        Command::new(env!("CARGO_BIN_EXE_meditor-transcribe"))
-            .current_dir(root)
-            .arg(engine.file_name().unwrap())
-            .arg(model.file_name().unwrap())
-            .arg(audio.file_name().unwrap())
-            .arg(output)
-            .output()
+        Ok::<_, anyhow::Error>(transcribe(&engine, &model, &audio, &root.join(output)))
     };
 
-    let success = run("multilingual model.bin", "字幕.srt")?;
-    assert!(
-        success.status.success(),
-        "{}",
-        String::from_utf8_lossy(&success.stderr)
-    );
+    run("multilingual model.bin", "字幕.srt")??;
     let result = root.join("字幕.srt");
     let exported = fs::read(&result)?;
     let captions = import_srt(&result)?;
@@ -83,9 +72,8 @@ fn local_srt_roundtrip_and_failures() -> Result<()> {
     );
     assert_eq!(fs::read(&audio)?, original_audio);
 
-    let existing = run("engine failure.bin", "字幕.srt")?;
-    assert!(!existing.status.success());
-    assert!(String::from_utf8_lossy(&existing.stderr).contains("既に存在"));
+    let existing = run("engine failure.bin", "字幕.srt")?.unwrap_err();
+    assert!(existing.to_string().contains("既に存在"), "{existing:#}");
     assert_eq!(fs::read(&result)?, exported);
 
     for (model, error) in [
@@ -94,22 +82,24 @@ fn local_srt_roundtrip_and_failures() -> Result<()> {
         ("no speech.bin", "発話が見つかりません"),
         ("no output.bin", "SRT を生成しません"),
     ] {
-        let result = run(model, "failed.srt")?;
-        assert!(!result.status.success(), "{model}");
-        let stderr = String::from_utf8_lossy(&result.stderr);
-        assert!(stderr.contains(error), "{stderr}");
+        let err = run(model, "failed.srt")?.unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains(error), "{model}: {message}");
         assert!(!root.join("failed.srt").exists(), "{model}");
     }
 
-    let race = run("output race.bin", "race.srt")?;
-    assert!(!race.status.success());
-    assert!(String::from_utf8_lossy(&race.stderr).contains("SRT を確定できません"));
+    let race = run("output race.bin", "race.srt")?.unwrap_err();
+    let race_msg = format!("{race:#}");
+    assert!(race_msg.contains("SRT を確定できません"), "{race_msg}");
     assert_eq!(fs::read(root.join("race.srt"))?, b"another writer");
 
     write_wave(&audio, 48_000)?;
-    let unsupported = run("engine failure.bin", "wrong-rate.srt")?;
-    assert!(!unsupported.status.success());
-    assert!(String::from_utf8_lossy(&unsupported.stderr).contains("モノラル 16 kHz"));
+    let unsupported = run("engine failure.bin", "wrong-rate.srt")?.unwrap_err();
+    let unsupported_msg = format!("{unsupported:#}");
+    assert!(
+        unsupported_msg.contains("モノラル 16 kHz"),
+        "{unsupported_msg}"
+    );
     assert!(!root.join("wrong-rate.srt").exists());
     Ok(())
 }

@@ -71,7 +71,6 @@ export component CheckWindow inherits Window {
     in property <string> status-message: "";
 
     in property <image> preview-frame;
-    in property <string> active-caption-text: "";
     in property <string> active-subtitle-id: "";
     in property <bool> active-caption-selected: false;
     in property <bool> is-playing: false;
@@ -249,34 +248,21 @@ export component CheckWindow inherits Window {
                         image-fit: contain;
                     }
 
-                    if !root.active-caption-text.is-empty: Rectangle {
+                    // The subtitle itself is drawn into the frame by the daemon (libass), the same
+                    // rasterizer as perception frames and exports. This region only selects it.
+                    if !root.active-subtitle-id.is-empty: Rectangle {
                         width: min(parent.width - 40px, 680px);
-                        height: caption-text.preferred-height + 16px;
+                        height: 56px;
                         x: (parent.width - self.width) / 2;
                         y: parent.height - self.height - 16px;
-                        background: #090b10bb;
+                        background: transparent;
                         border-radius: 6px;
-                        border-width: root.active-caption-selected ? 2px : 1px;
-                        border-color: root.active-caption-selected ? #60a5fa : #334155;
+                        border-width: root.active-caption-selected ? 2px : 0px;
+                        border-color: #60a5fa;
 
-                        caption-text := Text {
-                            x: 10px;
-                            y: 8px;
-                            width: parent.width - 20px;
-                            text: root.active-caption-text;
-                            color: #ffffff;
-                            font-size: 18px;
-                            font-weight: 600;
-                            horizontal-alignment: center;
-                            wrap: word-wrap;
-                        }
                         TouchArea {
                             mouse-cursor: pointer;
-                            clicked => {
-                                if !root.active-subtitle-id.is-empty {
-                                    root.select-subtitle(root.active-subtitle-id);
-                                }
-                            }
+                            clicked => { root.select-subtitle(root.active-subtitle-id); }
                         }
                     }
 

@@ -4,6 +4,7 @@
 //! accept or reject a proposal at compile time.
 
 use crate::{
+    cache::SessionRuntime,
     jobs::handle_run_local_media_job,
     media::{
         self, CompareFramesParams, FrameInspectParams, ImageFormat, LOUDNESS_STANDARD,
@@ -13,6 +14,7 @@ use crate::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use meditor_core::{
+    caption_overlay::CaptionIntervalIndex,
     export::ExportSettings,
     history::RollbackPolicy,
     project::{CanvasAspect, Project},
@@ -26,6 +28,7 @@ use meditor_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
@@ -496,6 +499,18 @@ pub fn dispatch_tool(
     name: &str,
     args: &Value,
 ) -> ToolCallOutput {
+    dispatch_tool_with_runtime(project_id, video_info, policy, mcp, None, name, args)
+}
+
+pub fn dispatch_tool_with_runtime(
+    project_id: &str,
+    video_info: &VideoProbeInfo,
+    policy: DataDisclosurePolicy,
+    mcp: &mut McpProposalService<'_>,
+    runtime: Option<&mut SessionRuntime>,
+    name: &str,
+    args: &Value,
+) -> ToolCallOutput {
     if let Some(requested_project_id) = args.get("project_id").and_then(Value::as_str)
         && requested_project_id != project_id
     {
@@ -512,11 +527,13 @@ pub fn dispatch_tool(
 
     match name {
         "inspect_project_state" => handle_inspect_project_state(project_id, video_info, mcp, args),
-        "read_timeline_window" => handle_read_timeline_window(mcp, args),
-        "read_transcription" => handle_read_transcription(policy, mcp, args),
-        "inspect_video_frame" => handle_inspect_video_frame(policy, mcp, args),
-        "measure_audio_loudness" => handle_measure_audio_loudness(policy, mcp, args),
-        "analyze_waveform_and_speech" => handle_analyze_waveform_and_speech(policy, mcp, args),
+        "read_timeline_window" => handle_read_timeline_window(mcp, runtime, args),
+        "read_transcription" => handle_read_transcription(policy, mcp, runtime, args),
+        "inspect_video_frame" => handle_inspect_video_frame(policy, mcp, runtime, args),
+        "measure_audio_loudness" => handle_measure_audio_loudness(policy, mcp, runtime, args),
+        "analyze_waveform_and_speech" => {
+            handle_analyze_waveform_and_speech(policy, mcp, runtime, args)
+        }
         "read_annotations" => handle_read_annotations(mcp, args),
         "propose_edits" => handle_propose_edits(mcp, args),
         "update_proposal" => handle_update_proposal(mcp, args),
@@ -524,7 +541,7 @@ pub fn dispatch_tool(
         "propose_rollback" => handle_propose_rollback(mcp, args),
         "run_local_media_job" => handle_run_local_media_job(mcp, args),
         "request_export" => handle_request_export(mcp, args),
-        "verify_proposal" => handle_verify_proposal(policy, mcp, args),
+        "verify_proposal" => handle_verify_proposal(policy, mcp, runtime, args),
         "compare_proposal_frames" => handle_compare_proposal_frames(policy, mcp, args),
         "submit_proposal_for_review" => handle_submit_proposal_for_review(mcp, args),
         "get_review_status" => handle_get_review_status(mcp, args),
@@ -576,15 +593,31 @@ fn parse_target(args: &Value) -> Result<TargetSpec, ToolError> {
     }
 }
 
-fn resolve_target_project(
-    mcp: &McpProposalService<'_>,
+fn resolve_target_project<'a>(
+    mcp: &'a McpProposalService<'_>,
     target: &TargetSpec,
-) -> Result<Project, ToolError> {
+) -> Result<Cow<'a, Project>, ToolError> {
     match target {
-        TargetSpec::Committed => Ok(mcp.project().clone()),
+        TargetSpec::Committed => Ok(Cow::Borrowed(mcp.project())),
         TargetSpec::Proposal(id) => mcp
             .resolve_project(Some(id))
+            .map(Cow::Owned)
             .map_err(ToolError::from_proposal_error),
+    }
+}
+
+fn caption_index_for_target<'a>(
+    mcp: &McpProposalService<'_>,
+    target: &TargetSpec,
+    project: &Project,
+    runtime: Option<&'a mut SessionRuntime>,
+) -> Cow<'a, CaptionIntervalIndex> {
+    match (target, runtime) {
+        (TargetSpec::Committed, Some(rt)) => {
+            let digest = &mcp.current_revision().state_digest;
+            Cow::Borrowed(rt.caption_index_for(digest, &project.captions))
+        }
+        _ => Cow::Owned(CaptionIntervalIndex::build(&project.captions)),
     }
 }
 
@@ -862,7 +895,11 @@ fn handle_inspect_project_state(
     }))
 }
 
-fn handle_read_timeline_window(mcp: &McpProposalService<'_>, args: &Value) -> ToolCallOutput {
+fn handle_read_timeline_window(
+    mcp: &McpProposalService<'_>,
+    runtime: Option<&mut SessionRuntime>,
+    args: &Value,
+) -> ToolCallOutput {
     let target = match parse_target(args) {
         Ok(t) => t,
         Err(e) => return ToolCallOutput::err_json(e),
@@ -925,14 +962,26 @@ fn handle_read_timeline_window(mcp: &McpProposalService<'_>, args: &Value) -> To
         Vec::new()
     };
 
-    let mut matching_subtitles = Vec::new();
-    if include_set.contains("subtitles") {
-        for (row, caption) in project.captions.iter().enumerate() {
-            let (tl_start, tl_end, src_start, src_end) =
-                media::caption_times(&project, clip, caption);
-            if tl_start < range_us[1] && tl_end > range_us[0] {
+    let (subtitles, next_cursor) = if include_set.contains("subtitles") {
+        let index = caption_index_for_target(mcp, &target, &project, runtime);
+        let (q_start, q_end) = if project.captions_use_source_time {
+            (
+                range_us[0].saturating_add(clip.source_start_us),
+                range_us[1].saturating_add(clip.source_start_us),
+            )
+        } else {
+            (range_us[0], range_us[1])
+        };
+        let (page_rows, has_more) = index.overlapping_page(q_start, q_end, offset, limit);
+        let page_end = offset.saturating_add(page_rows.len());
+        let items: Vec<Value> = page_rows
+            .into_iter()
+            .filter_map(|row| {
+                let caption = project.captions.get(row)?;
+                let (tl_start, tl_end, src_start, src_end) =
+                    media::caption_times(&project, clip, caption);
                 let resolved_style = project.resolve_caption_style(caption);
-                matching_subtitles.push(json!({
+                Some(json!({
                     "row": row,
                     "id": caption.id,
                     "speaker": caption.speaker,
@@ -944,21 +993,17 @@ fn handle_read_timeline_window(mcp: &McpProposalService<'_>, args: &Value) -> To
                     "digest": compute_caption_digest(caption).0,
                     "edited": project.edited_caption_ids.contains(&caption.id),
                     "style": resolved_style,
-                }));
-            }
-        }
-    }
-    let total_subs = matching_subtitles.len();
-    let page_end = (offset + limit).min(total_subs);
-    let subtitles = if offset < total_subs {
-        matching_subtitles[offset..page_end].to_vec()
+                }))
+            })
+            .collect();
+        let next = if has_more {
+            Some(page_end.to_string())
+        } else {
+            None
+        };
+        (items, next)
     } else {
-        Vec::new()
-    };
-    let next_cursor = if page_end < total_subs {
-        Some(page_end.to_string())
-    } else {
-        None
+        (Vec::new(), None)
     };
 
     let audio_settings: Vec<Value> = if include_set.contains("audio_settings") {
@@ -1054,6 +1099,7 @@ fn handle_read_timeline_window(mcp: &McpProposalService<'_>, args: &Value) -> To
 fn handle_read_transcription(
     policy: DataDisclosurePolicy,
     mcp: &McpProposalService<'_>,
+    runtime: Option<&mut SessionRuntime>,
     args: &Value,
 ) -> ToolCallOutput {
     if !policy.allow_transcription {
@@ -1087,51 +1133,100 @@ fn handle_read_transcription(
     let project = mcp.project();
     let clip = project.playback_range(mcp.duration_us());
 
-    let matched: Vec<Value> = project
-        .captions
-        .iter()
-        .filter_map(|caption| {
-            let (tl_start, tl_end, src_start, src_end) =
-                media::caption_times(project, clip, caption);
-            if let Some([r_start, r_end]) = source_range
-                && !(src_start < r_end && src_end > r_start)
-            {
-                return None;
+    let to_utterance_json = |caption: &meditor_core::project::Caption| -> Value {
+        let (tl_start, tl_end, src_start, src_end) = media::caption_times(project, clip, caption);
+        let mut item = json!({
+            "utterance_id": caption.id,
+            "speaker": caption.speaker,
+            "source_start_us": src_start,
+            "source_end_us": src_end,
+            "timeline_start_us": tl_start,
+            "timeline_end_us": tl_end,
+            "text": caption.text,
+        });
+        if include_words {
+            item["words"] = json!([]);
+        }
+        item
+    };
+
+    let (utterances, has_more) = if let Some([r_start, r_end]) = source_range {
+        let index = caption_index_for_target(mcp, &TargetSpec::Committed, project, runtime);
+        let (q_start, q_end) = if project.captions_use_source_time {
+            (r_start, r_end)
+        } else {
+            (
+                r_start.saturating_sub(clip.source_start_us),
+                r_end.saturating_sub(clip.source_start_us),
+            )
+        };
+        if speaker_filter.is_none() && query_filter.is_none() {
+            let (rows, more) = index.overlapping_page(q_start, q_end, offset, limit);
+            let items = rows
+                .into_iter()
+                .filter_map(|row| project.captions.get(row).map(to_utterance_json))
+                .collect();
+            (items, more)
+        } else {
+            let mut items = Vec::with_capacity(limit);
+            let mut seen = 0usize;
+            let mut more = false;
+            for row in index.overlapping_rows(q_start, q_end) {
+                let Some(caption) = project.captions.get(row) else {
+                    continue;
+                };
+                if let Some(speaker) = speaker_filter
+                    && caption.speaker != speaker
+                {
+                    continue;
+                }
+                if let Some(query) = query_filter
+                    && !caption.text.contains(query)
+                {
+                    continue;
+                }
+                if seen < offset {
+                    seen += 1;
+                } else if items.len() < limit {
+                    items.push(to_utterance_json(caption));
+                    seen += 1;
+                } else {
+                    more = true;
+                    break;
+                }
             }
+            (items, more)
+        }
+    } else {
+        let mut items = Vec::with_capacity(limit);
+        let mut seen = 0usize;
+        let mut more = false;
+        for caption in &project.captions {
             if let Some(speaker) = speaker_filter
                 && caption.speaker != speaker
             {
-                return None;
+                continue;
             }
             if let Some(query) = query_filter
                 && !caption.text.contains(query)
             {
-                return None;
+                continue;
             }
-            let mut item = json!({
-                "utterance_id": caption.id,
-                "speaker": caption.speaker,
-                "source_start_us": src_start,
-                "source_end_us": src_end,
-                "timeline_start_us": tl_start,
-                "timeline_end_us": tl_end,
-                "text": caption.text,
-            });
-            if include_words {
-                item["words"] = json!([]);
+            if seen < offset {
+                seen += 1;
+            } else if items.len() < limit {
+                items.push(to_utterance_json(caption));
+                seen += 1;
+            } else {
+                more = true;
+                break;
             }
-            Some(item)
-        })
-        .collect();
-
-    let total = matched.len();
-    let end = (offset + limit).min(total);
-    let utterances = if offset < total {
-        matched[offset..end].to_vec()
-    } else {
-        Vec::new()
+        }
+        (items, more)
     };
-    let next_cursor = if end < total {
+
+    let end = offset.saturating_add(utterances.len());
+    let next_cursor = if has_more {
         Some(end.to_string())
     } else {
         None
@@ -1148,6 +1243,7 @@ fn handle_read_transcription(
 fn handle_inspect_video_frame(
     policy: DataDisclosurePolicy,
     mcp: &McpProposalService<'_>,
+    runtime: Option<&mut SessionRuntime>,
     args: &Value,
 ) -> ToolCallOutput {
     if !policy.allow_video_frames {
@@ -1234,7 +1330,8 @@ fn handle_inspect_video_frame(
         show_guides,
         contact_sheet,
     };
-    match media::inspect_video_frames(&project, mcp.duration_us(), &params) {
+    let index = caption_index_for_target(mcp, &target, &project, runtime);
+    match media::inspect_video_frames_indexed(&project, mcp.duration_us(), &params, Some(&index)) {
         Ok(output) => ToolCallOutput::ok_image_and_json(
             &output.image_bytes,
             output.mime_type,
@@ -1258,6 +1355,7 @@ fn handle_inspect_video_frame(
 fn handle_measure_audio_loudness(
     policy: DataDisclosurePolicy,
     mcp: &McpProposalService<'_>,
+    runtime: Option<&mut SessionRuntime>,
     args: &Value,
 ) -> ToolCallOutput {
     if !policy.allow_audio_metrics {
@@ -1333,7 +1431,12 @@ fn handle_measure_audio_loudness(
             series_step_ms,
             clipping_threshold_dbtp: clipping_threshold,
         };
-        match media::measure_audio_loudness(&project, mcp.duration_us(), &params) {
+        match media::measure_audio_loudness_cached(
+            &project,
+            mcp.duration_us(),
+            &params,
+            runtime.as_deref(),
+        ) {
             Ok(metrics) => {
                 measurements.insert(scope.clone(), serde_json::to_value(metrics).unwrap());
             }
@@ -1355,6 +1458,7 @@ fn handle_measure_audio_loudness(
 fn handle_analyze_waveform_and_speech(
     policy: DataDisclosurePolicy,
     mcp: &McpProposalService<'_>,
+    mut runtime: Option<&mut SessionRuntime>,
     args: &Value,
 ) -> ToolCallOutput {
     if !policy.allow_audio_metrics {
@@ -1412,7 +1516,32 @@ fn handle_analyze_waveform_and_speech(
         min_silence_ms,
         compare_subtitle_ids: &compare_subtitle_ids,
     };
-    match media::analyze_waveform_and_speech(&project, mcp.duration_us(), &params) {
+    if !compare_subtitle_ids.is_empty()
+        && matches!(target, TargetSpec::Committed)
+        && let Some(rt) = runtime.as_deref_mut()
+    {
+        rt.ensure_caption_index(&mcp.current_revision().state_digest, &project.captions);
+    }
+    let cache_ref = runtime.as_deref();
+    let owned_index: Option<CaptionIntervalIndex>;
+    let caption_index: Option<&CaptionIntervalIndex> = if compare_subtitle_ids.is_empty() {
+        None
+    } else if matches!(target, TargetSpec::Committed)
+        && let Some(idx) =
+            cache_ref.and_then(|rt| rt.cached_caption_index(&mcp.current_revision().state_digest))
+    {
+        Some(idx)
+    } else {
+        owned_index = Some(CaptionIntervalIndex::build(&project.captions));
+        owned_index.as_ref()
+    };
+    match media::analyze_waveform_and_speech_cached(
+        &project,
+        mcp.duration_us(),
+        &params,
+        cache_ref,
+        caption_index,
+    ) {
         Ok(analysis) => ToolCallOutput::ok_json(json!({
             "revision": mcp.current_revision().number.0,
             "target": target_json(&target),
@@ -1779,6 +1908,7 @@ fn handle_request_export(mcp: &mut McpProposalService<'_>, args: &Value) -> Tool
 fn handle_verify_proposal(
     policy: DataDisclosurePolicy,
     mcp: &mut McpProposalService<'_>,
+    runtime: Option<&mut SessionRuntime>,
     args: &Value,
 ) -> ToolCallOutput {
     let Some(proposal_id_str) = args.get("proposal_id").and_then(Value::as_str) else {
@@ -1850,19 +1980,24 @@ fn handle_verify_proposal(
                     series_step_ms: 1000,
                     clipping_threshold_dbtp: clipping_threshold,
                 };
-                let before = match media::measure_audio_loudness(
+                let before = match media::measure_audio_loudness_cached(
                     &committed,
                     duration_us,
                     &loudness_params,
+                    runtime.as_deref(),
                 ) {
                     Ok(m) => m,
                     Err(err) => return ToolCallOutput::err_json(classify_media_error(err)),
                 };
-                let after =
-                    match media::measure_audio_loudness(&staged, duration_us, &loudness_params) {
-                        Ok(m) => m,
-                        Err(err) => return ToolCallOutput::err_json(classify_media_error(err)),
-                    };
+                let after = match media::measure_audio_loudness_cached(
+                    &staged,
+                    duration_us,
+                    &loudness_params,
+                    runtime.as_deref(),
+                ) {
+                    Ok(m) => m,
+                    Err(err) => return ToolCallOutput::err_json(classify_media_error(err)),
+                };
 
                 let mut reasons = Vec::new();
                 if let Some(target) = target_lufs
@@ -2006,18 +2141,22 @@ fn handle_verify_proposal(
                     min_silence_ms,
                     compare_subtitle_ids: &subtitle_ids,
                 };
-                let before = match media::analyze_waveform_and_speech(
+                let before = match media::analyze_waveform_and_speech_cached(
                     &committed,
                     duration_us,
                     &waveform_params,
+                    runtime.as_deref(),
+                    None,
                 ) {
                     Ok(a) => a,
                     Err(err) => return ToolCallOutput::err_json(classify_media_error(err)),
                 };
-                let after = match media::analyze_waveform_and_speech(
+                let after = match media::analyze_waveform_and_speech_cached(
                     &staged,
                     duration_us,
                     &waveform_params,
+                    runtime.as_deref(),
+                    None,
                 ) {
                     Ok(a) => a,
                     Err(err) => return ToolCallOutput::err_json(classify_media_error(err)),
