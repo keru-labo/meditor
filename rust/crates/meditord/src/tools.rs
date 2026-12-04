@@ -374,7 +374,7 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "run_local_media_job",
-            "Run local transcription (whisper-cli), speaker diarization (sherpa-onnx), or proxy generation on the local machine; reports UNSUPPORTED for separate_audio when no separation backend is available.",
+            "Run local transcription (whisper-cli), speaker diarization (sherpa-onnx), audio source separation (sherpa-onnx spleeter), or proxy generation on the local machine; separate_audio reports UNSUPPORTED when no separation backend is configured.",
             json!({
                 "type": "object",
                 "required": ["job_kind"],
@@ -394,6 +394,10 @@ pub fn tool_definitions() -> Vec<Value> {
                     "num_speakers": { "type": "integer", "minimum": 1 },
                     "cluster_threshold": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
                     "speaker_names": { "type": "array", "items": { "type": "string" } },
+                    "separation_engine_path": { "type": "string" },
+                    "vocals_model_path": { "type": "string" },
+                    "accompaniment_model_path": { "type": "string" },
+                    "output_dir": { "type": "string" },
                     "width": { "type": "integer", "minimum": 160, "maximum": 1920, "default": 640 },
                     "crf": { "type": "integer", "minimum": 14, "maximum": 40, "default": 28 },
                     "output_path": { "type": "string" }
@@ -2949,11 +2953,17 @@ mod tests {
             "num_speakers",
             "cluster_threshold",
             "speaker_names",
+            "separation_engine_path",
+            "vocals_model_path",
+            "accompaniment_model_path",
+            "output_dir",
         ] {
             assert!(
                 props.get(required_prop).is_some(),
                 "missing schema property {required_prop}"
             );
         }
+        let desc = tool["description"].as_str().unwrap();
+        assert!(desc.contains("UNSUPPORTED"), "description: {desc}");
     }
 }
