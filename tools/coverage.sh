@@ -3,19 +3,14 @@ set -euo pipefail
 
 repository=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 report_dir="$repository/artifacts/coverage"
-fixture_dir=$(mktemp -d)
-trap 'rm -rf -- "$fixture_dir"' EXIT
 
 cd "$repository/rust"
 mkdir -p "$report_dir"
 
 cargo llvm-cov clean --workspace
-cargo llvm-cov --locked --tests --no-report
-cargo llvm-cov run --locked --bin meditor-fixture --no-report -- "$fixture_dir"
-SDL_AUDIODRIVER=dummy xvfb-run -a timeout 55s \
-    cargo llvm-cov run --locked --bin meditor --no-report -- --smoke-test "$fixture_dir/fixture.json"
+cargo llvm-cov --workspace --locked --tests --no-report
 
-report_scope='(^|/)(tests/|bin/meditor-fixture\.rs$)'
+report_scope='(^|/)tests/'
 cargo llvm-cov report --workspace --ignore-filename-regex "$report_scope" \
     --json --summary-only --output-path "$report_dir/coverage.json"
 cargo llvm-cov report --workspace --ignore-filename-regex "$report_scope" \

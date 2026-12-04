@@ -27,21 +27,15 @@ jobs:
       - name: Install test dependencies
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config libclang-dev libfontconfig-dev libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libsdl2-dev ffmpeg xvfb xauth libxkbcommon-x11-0 fonts-noto-cjk python3 python3-venv
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config libfontconfig-dev ffmpeg xvfb xauth libxkbcommon-x11-0 fonts-noto-cjk python3 python3-venv
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Collect the Gherkin catalogue
-        id: catalogue
-        if: github.event_name == 'pull_request'
-        run: python3 tools/gherkin_report_catalog.py artifacts/bdd-catalogue
-      - name: Upload the Gherkin catalogue
-        if: github.event_name == 'pull_request'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: meditor-bdd-catalogue-${{ github.run_attempt }}
-          path: artifacts/bdd-catalogue/
-          include-hidden-files: true
-          if-no-files-found: error
-          retention-days: 14
+      - name: Collect and test the Gherkin catalogue
+        run: |
+          python3 tools/gherkin_report_catalog.py artifacts/bdd-catalogue
+          python3 -m venv "$RUNNER_TEMP/catalogue-venv"
+          python="$RUNNER_TEMP/catalogue-venv/bin/python"
+          "$python" -m pip install --require-hashes --only-binary=:all: -r tools/docs-check-requirements.txt
+          "$python" -m unittest discover -s tools -p 'test_*.py'
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: '1.100.0'
@@ -53,87 +47,6 @@ jobs:
       - run: cargo fmt --manifest-path rust/Cargo.toml --check
       - run: cargo clippy --manifest-path rust/Cargo.toml --locked --release --all-targets -- -D warnings
       - run: cargo test --manifest-path rust/Cargo.toml --locked --release
-      - name: Exercise preview and feature captures with 10,000 captions
-        env:
-          SDL_AUDIODRIVER: dummy
-        run: |
-          rust/target/release/meditor-fixture artifacts/fixture
-          xvfb-run -a timeout 55s rust/target/release/meditor --feature-screenshots artifacts/fixture/fixture.json artifacts/feature-screenshots
-          for name in editor subtitle-style subtitle-preview ai-edit export-settings; do
-            test -s "artifacts/feature-screenshots/$name.png"
-          done
-      - name: Capture the BDD editor scenarios
-        if: github.event_name == 'pull_request'
-        env:
-          SDL_AUDIODRIVER: dummy
-        run: xvfb-run -a timeout 95s rust/target/release/meditor --history-bdd-report artifacts/fixture/fixture.json artifacts/history-report
-      - name: Upload the BDD screen evidence
-        if: ${{ !cancelled() && hashFiles('artifacts/history-report/report.json') != '' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: meditor-bdd-ui-evidence-${{ github.run_attempt }}
-          path: |
-            artifacts/history-report/report.json
-            artifacts/history-report/*.png
-          if-no-files-found: error
-          retention-days: 14
-      - name: Upload editor operation evidence
-        if: ${{ !cancelled() && hashFiles('artifacts/history-report/editor/report.json') != '' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: meditor-editor-ui-evidence-${{ github.run_attempt }}
-          path: artifacts/history-report/editor/
-          if-no-files-found: error
-          retention-days: 14
-      - name: Prepare the Undo/Redo subset for the current Pages publisher
-        if: ${{ !cancelled() && github.run_attempt == '1' && hashFiles('artifacts/history-report/report.json') != '' }}
-        run: |
-          python3 - <<'PY'
-          import json
-          import shutil
-          from pathlib import Path
-
-          full = Path("artifacts/history-report")
-          legacy = Path("artifacts/history-report-legacy")
-          legacy.mkdir(exist_ok=True)
-          report = json.loads((full / "report.json").read_text(encoding="utf-8"))
-          report["scenarios"] = report["scenarios"][:2]
-          (legacy / "report.json").write_text(json.dumps(report), encoding="utf-8")
-          for stage in full.glob("[12]-*.png"):
-              shutil.copyfile(stage, legacy / stage.name)
-          PY
-      - name: Upload evidence for the current Pages publisher
-        if: ${{ !cancelled() && hashFiles('artifacts/history-report-legacy/report.json') != '' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: meditor-history-report
-          path: artifacts/history-report-legacy/
-          if-no-files-found: error
-          retention-days: 14
-      - name: Verify the HTML report with the captured screenshots
-        if: ${{ !cancelled() && steps.catalogue.outcome == 'success' }}
-        shell: bash
-        env:
-          PR: ${{ github.event.pull_request.number }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          python3 -m venv "$RUNNER_TEMP/report-venv"
-          python="$RUNNER_TEMP/report-venv/bin/python"
-          "$python" -m pip install --require-hashes --only-binary=:all: -r tools/docs-check-requirements.txt
-          "$python" -m unittest discover -s tools -p 'test_*report*.py'
-          (cd artifacts/bdd-catalogue && "$python" -m zipfile -c ../bdd-catalogue.zip docs)
-          evidence=()
-          if [ -f artifacts/history-report/report.json ]; then
-            (cd artifacts/history-report && "$python" -m zipfile -c ../history-report.zip report.json ./*.png)
-            evidence=(--evidence artifacts/history-report.zip)
-          fi
-          if [ -f artifacts/history-report/editor/report.json ]; then
-            (cd artifacts/history-report/editor && "$python" -m zipfile -c ../../editor-report.zip report.json ./*.png)
-            evidence+=(--editor-evidence artifacts/editor-report.zip)
-          fi
-          "$python" tools/render-history-report.py artifacts/bdd-catalogue.zip artifacts/history-report-preview \
-            --pr "$PR" --sha "$HEAD_SHA" --run "$GITHUB_RUN_ID" "${evidence[@]}"
-          test -s artifacts/history-report-preview/index.html
       - name: Verify the history BDD detects a known regression
         shell: bash
         run: |
@@ -148,7 +61,7 @@ jobs:
           sed -i '/^            self\.redo\.clear();$/d' "$history"
           cargo test --manifest-path "$mutation/rust/Cargo.toml" \
             --target-dir "$mutation/target" --locked --release \
-            --test history_bdd -- --ignored --exact --nocapture history_bdd_detects_redo_regression \
+            -p meditor-core --test history_bdd -- --ignored --exact --nocapture history_bdd_detects_redo_regression \
             | tee "$mutation/history-bdd.log"
           if ! grep -q '^DETECTED docs/features/edit-history.feature:' "$mutation/history-bdd.log"; then
             echo "::error::The history BDD did not report the redo regression"
@@ -156,7 +69,7 @@ jobs:
           fi
 
   windows:
-    name: Windows tests and screenshot
+    name: Windows build and tests
     runs-on: windows-2022
     timeout-minutes: 25
     steps:
@@ -168,7 +81,7 @@ jobs:
         with:
           workspaces: rust
           cache-on-failure: true
-      - name: Prepare pinned FFmpeg SDK
+      - name: Prepare pinned FFmpeg CLI
         run: |
           $archive = Join-Path $env:RUNNER_TEMP 'ffmpeg-sdk.7z'
           $sdk = Join-Path $env:RUNNER_TEMP 'ffmpeg-9.1-full_build-shared'
@@ -181,32 +94,8 @@ jobs:
           }
           & "$env:ProgramFiles/7-Zip/7z.exe" x -y "-o$env:RUNNER_TEMP" $archive
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          "FFMPEG_DIR=$sdk" >> $env:GITHUB_ENV
           (Join-Path $sdk 'bin') >> $env:GITHUB_PATH
-      - name: Build and test the Rust editor
+      - name: Build and test the Rust workspace
         run: |
-          $env:LIBCLANG_PATH = Join-Path $env:ProgramFiles 'LLVM/bin'
           cargo test --manifest-path rust/Cargo.toml --locked --release
           exit $LASTEXITCODE
-      - name: Capture feature screenshots with the 10,000-caption fixture
-        env:
-          SDL_AUDIODRIVER: dummy
-        run: |
-          & rust/target/release/meditor-fixture.exe artifacts/fixture
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $screenshots = Join-Path $env:RUNNER_TEMP 'meditor-windows-screenshots'
-          New-Item -ItemType Directory -Path $screenshots -ErrorAction Stop | Out-Null
-          $stderr = Join-Path $env:RUNNER_TEMP 'meditor-windows.stderr.txt'
-          $app = Start-Process -FilePath rust/target/release/meditor.exe `
-            -ArgumentList '--feature-screenshots', 'artifacts/fixture/fixture.json', "`"$screenshots`"" -NoNewWindow -PassThru -RedirectStandardError $stderr
-          if (-not $app.WaitForExit(55000)) { $app.Kill(); throw 'Rust editor screenshot timed out' }
-          if ($app.ExitCode -ne 0) {
-            Get-Content -LiteralPath $stderr
-            throw "Rust editor screenshot failed ($($app.ExitCode))"
-          }
-          foreach ($name in @('editor', 'subtitle-style', 'subtitle-preview', 'ai-edit', 'export-settings')) {
-            $png = Join-Path $screenshots "$name.png"
-            if (-not (Test-Path -LiteralPath $png -PathType Leaf) -or (Get-Item -LiteralPath $png).Length -eq 0) {
-              throw "Missing or empty Windows screenshot: $name.png"
-            }
-          }

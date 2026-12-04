@@ -5,19 +5,17 @@ on:
     paths:
       - '.github/workflows/z3.yml'
       - 'verification/z3/**'
-      - 'rust/src/main.rs'
       - 'rust/crates/meditor-core/src/project.rs'
-      - 'rust/src/video.rs'
-      - 'rust/ui/editor.slint'
+      - 'rust/crates/meditord/src/media.rs'
+      - 'rust/crates/meditor-ui/src/model.rs'
   push:
     branches: [main]
     paths:
       - '.github/workflows/z3.yml'
       - 'verification/z3/**'
-      - 'rust/src/main.rs'
       - 'rust/crates/meditor-core/src/project.rs'
-      - 'rust/src/video.rs'
-      - 'rust/ui/editor.slint'
+      - 'rust/crates/meditord/src/media.rs'
+      - 'rust/crates/meditor-ui/src/model.rs'
 
 permissions:
   contents: read

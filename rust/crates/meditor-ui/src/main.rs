@@ -128,7 +128,6 @@ fn sync_window(ui: &CheckWindow, ctrl: &UiController<UnixDaemonTransport>) {
     if let Some(frame) = &st.current_frame {
         ui.set_preview_frame(decoded_frame_to_slint_image(frame));
     }
-    ui.set_active_caption_text(SharedString::from(st.active_caption_text.as_str()));
     let active_id = st.active_subtitle_ids.first().cloned().unwrap_or_default();
     let active_selected = matches!(
         &st.selection,
