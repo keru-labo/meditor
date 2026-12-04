@@ -1,6 +1,6 @@
 [workspace]
-members = [".", "crates/meditor-core"]
-default-members = [".", "crates/meditor-core"]
+members = [".", "crates/meditor-core", "crates/meditord", "crates/meditor-mcp", "crates/meditor-ui"]
+default-members = [".", "crates/meditor-core", "crates/meditord", "crates/meditor-mcp", "crates/meditor-ui"]
 resolver = "3"
 
 [package]
@@ -39,4 +39,5 @@ sdl2 = { version = "=0.39.0", features = ["bundled", "static-link"] }
 sdl2 = { version = "=0.39.0", features = ["use-pkgconfig"] }
 
 [dev-dependencies]
+meditord = { path = "crates/meditord" }
 proptest = { version = "=1.12.0", default-features = false, features = ["std"] }

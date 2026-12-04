@@ -4,13 +4,66 @@
 //! [`crate::human_review::HumanReviewController`] commits a proposal to a [`Revision`].
 
 use crate::{
-    history::{Edit, EditHistory, EditTarget},
-    project::{Caption, ClipRange, Project, Track},
+    export::{ExportSettings, ExportSnapshot},
+    history::{
+        Edit, EditHistory, EditTarget, HistoryEntry, ImpactedDescendant, RollbackAnalysis,
+        RollbackPolicy,
+    },
+    project::{
+        AudioClip, Caption, ClipRange, ProcessingGraph, Project, ProxyMetadata, Track, VideoCanvas,
+        VideoClip, VideoTrack,
+    },
     sha256::sha256_prefixed,
-    subtitle_style::SubtitleStyle,
+    subtitle_style::{SubtitleStyle, SubtitleStylePatch},
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fmt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    path::PathBuf,
+};
+
+/// Project-level disclosure controls enforced by the MCP layer (DESIGN.md R6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataDisclosurePolicy {
+    pub allow_video_frames: bool,
+    pub allow_audio_metrics: bool,
+    pub allow_transcription: bool,
+}
+
+impl Default for DataDisclosurePolicy {
+    fn default() -> Self {
+        Self {
+            allow_video_frames: true,
+            allow_audio_metrics: true,
+            allow_transcription: true,
+        }
+    }
+}
+
+/// Accepts `-96.0..=12.0` dB so the resulting linear factor stays within `Project::validate`'s
+/// `0.0..=4.0` range.
+pub fn db_to_linear_gain(gain_db: f64) -> Result<f64, String> {
+    if !gain_db.is_finite() || !(-96.0..=12.0).contains(&gain_db) {
+        return Err(format!(
+            "gain_db ({gain_db}) は -96.0〜12.0 dB の範囲で指定してください"
+        ));
+    }
+    let linear = 10_f64.powf(gain_db / 20.0);
+    if !linear.is_finite() || !(0.0..=4.0).contains(&linear) {
+        return Err(format!("gain_db ({gain_db}) を線形ゲインへ変換できません"));
+    }
+    Ok(linear)
+}
+
+/// Clamps non-finite and near-zero gains to `-96.0` dB so the result is finite and JSON-safe.
+pub fn linear_gain_to_db(gain: f64) -> f64 {
+    if !gain.is_finite() || gain <= 1e-5 {
+        -96.0
+    } else {
+        (20.0 * gain.log10()).clamp(-96.0, 12.05)
+    }
+}
 
 /// Monotonically increasing committed editing revision number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -47,6 +100,87 @@ pub struct AnnotationId(pub String);
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct EvidenceId(pub String);
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ExportJobId(pub String);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportApprovalMode {
+    #[default]
+    ConfirmBeforeExport,
+    ExportImmediately,
+}
+
+impl ExportApprovalMode {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "confirm_before_export" => Ok(Self::ConfirmBeforeExport),
+            "export_immediately" => Ok(Self::ExportImmediately),
+            other => Err(format!(
+                "不正な approval_mode です: {other} (confirm_before_export / export_immediately)"
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportJobStatus {
+    PendingUserApproval,
+    Running,
+    Succeeded,
+    Failed,
+    Rejected,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ResolvedExportSettings {
+    pub preset: String,
+    pub crf: String,
+    pub aspect_ratio: String,
+    pub fit_mode: String,
+    pub burn_subtitles: bool,
+}
+
+impl ResolvedExportSettings {
+    pub fn from_export_settings(settings: ExportSettings) -> Self {
+        let canvas = settings.canvas_layout();
+        Self {
+            preset: settings.preset_str().to_owned(),
+            crf: settings.crf().to_owned(),
+            aspect_ratio: canvas.aspect_ratio.as_str().to_owned(),
+            fit_mode: match canvas.fit_mode {
+                crate::project::CanvasFitMode::Contain => "contain".to_owned(),
+                crate::project::CanvasFitMode::Cover => "cover".to_owned(),
+            },
+            burn_subtitles: settings.burn_subtitles(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct ExportJob {
+    pub id: ExportJobId,
+    pub locked_revision: RevisionNumber,
+    pub locked_state_digest: StateDigest,
+    pub output_path: Option<PathBuf>,
+    pub final_output_path: Option<PathBuf>,
+    pub resolved_settings: ResolvedExportSettings,
+    pub approval_mode: ExportApprovalMode,
+    pub status: ExportJobStatus,
+    pub error: Option<String>,
+    pub(crate) snapshot: ExportSnapshot,
+}
+
+#[derive(Clone, Debug)]
+pub struct RequestExportRequest {
+    pub committed_revision: RevisionNumber,
+    pub output_path: Option<PathBuf>,
+    pub settings: ExportSettings,
+    pub approval_mode: ExportApprovalMode,
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExpectedDigests {
@@ -117,6 +251,15 @@ struct CanonicalProjectState<'a> {
     subtitle_style: &'a SubtitleStyle,
     captions: &'a [Caption],
     audio: &'a [Track],
+    video_tracks: &'a [VideoTrack],
+    video_clips: &'a [VideoClip],
+    audio_clips: &'a [AudioClip],
+    muted_audio_tracks: &'a BTreeSet<String>,
+    canvas: &'a VideoCanvas,
+    processing_graph: &'a ProcessingGraph,
+    project_subtitle_style_patch: &'a SubtitleStylePatch,
+    speaker_subtitle_styles: &'a BTreeMap<String, SubtitleStylePatch>,
+    subtitle_style_overrides: &'a BTreeMap<String, SubtitleStylePatch>,
 }
 
 /// Excludes saved history archive and media paths.
@@ -127,6 +270,15 @@ pub fn compute_state_digest(project: &Project) -> StateDigest {
         subtitle_style: &project.subtitle_style,
         captions: &project.captions,
         audio: &project.audio,
+        video_tracks: &project.video_tracks,
+        video_clips: &project.video_clips,
+        audio_clips: &project.audio_clips,
+        muted_audio_tracks: &project.muted_audio_tracks,
+        canvas: &project.canvas,
+        processing_graph: &project.processing_graph,
+        project_subtitle_style_patch: &project.project_subtitle_style_patch,
+        speaker_subtitle_styles: &project.speaker_subtitle_styles,
+        subtitle_style_overrides: &project.subtitle_style_overrides,
     };
     let encoded = serde_json::to_vec(&view).expect("canonical project state serializes");
     StateDigest(sha256_prefixed(&encoded))
@@ -243,6 +395,23 @@ pub struct Proposal {
     pub focus_timestamps_us: Vec<i64>,
     pub reject_reason: Option<String>,
     pub committed_revision: Option<RevisionNumber>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_of: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProposeRollbackRequest {
+    pub base_revision: RevisionNumber,
+    pub target_history_entry_id: String,
+    pub dependency_policy: RollbackPolicy,
+    pub confirm_cascade: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposeRollbackOutcome {
+    pub analysis: RollbackAnalysis,
+    pub proposal_id: Option<ProposalId>,
+    pub status: &'static str,
 }
 
 #[derive(Clone, Debug)]
@@ -285,6 +454,13 @@ pub enum ProposalError {
         proposal_id: ProposalId,
     },
     ProposalNotFound(ProposalId),
+    DependencyConflict {
+        target_history_entry_id: String,
+        impacted_descendants: Vec<ImpactedDescendant>,
+        requires_explicit_confirmation: bool,
+    },
+    HistoryEntryNotFound(String),
+    ExportJobNotFound(ExportJobId),
 }
 
 impl ProposalError {
@@ -295,6 +471,9 @@ impl ProposalError {
             Self::InvalidTransition { .. } => "INVALID_TRANSITION",
             Self::VerificationRequired { .. } => "VERIFICATION_REQUIRED",
             Self::ProposalNotFound(_) => "PROPOSAL_NOT_FOUND",
+            Self::DependencyConflict { .. } => "DEPENDENCY_CONFLICT",
+            Self::HistoryEntryNotFound(_) => "VALIDATION_FAILED",
+            Self::ExportJobNotFound(_) => "VALIDATION_FAILED",
         }
     }
 }
@@ -333,6 +512,21 @@ impl fmt::Display for ProposalError {
                 proposal_id.0
             ),
             Self::ProposalNotFound(id) => write!(f, "PROPOSAL_NOT_FOUND: {}", id.0),
+            Self::DependencyConflict {
+                target_history_entry_id,
+                impacted_descendants,
+                ..
+            } => write!(
+                f,
+                "DEPENDENCY_CONFLICT: rollback of {target_history_entry_id} impacts {} descendant change(s)",
+                impacted_descendants.len()
+            ),
+            Self::HistoryEntryNotFound(id) => {
+                write!(f, "VALIDATION_FAILED: history entry not found: {id}")
+            }
+            Self::ExportJobNotFound(id) => {
+                write!(f, "VALIDATION_FAILED: export job not found: {}", id.0)
+            }
         }
     }
 }
@@ -348,9 +542,13 @@ pub struct EditingSession {
     pub(crate) revision: Revision,
     pub(crate) proposals: Vec<Proposal>,
     pub(crate) annotations: Vec<Annotation>,
+    pub(crate) local_transcriptions: BTreeMap<String, Vec<Caption>>,
+    pub(crate) export_jobs: Vec<ExportJob>,
     next_proposal_seq: u64,
     next_annotation_seq: u64,
     next_evidence_seq: u64,
+    next_job_seq: u64,
+    next_export_seq: u64,
 }
 
 impl EditingSession {
@@ -370,9 +568,13 @@ impl EditingSession {
             },
             proposals: Vec::new(),
             annotations: Vec::new(),
+            local_transcriptions: BTreeMap::new(),
+            export_jobs: Vec::new(),
             next_proposal_seq: 0,
             next_annotation_seq: 0,
             next_evidence_seq: 0,
+            next_job_seq: 0,
+            next_export_seq: 0,
         }
     }
 
@@ -425,6 +627,30 @@ impl EditingSession {
     pub(crate) fn allocate_evidence_id(&mut self) -> EvidenceId {
         self.next_evidence_seq += 1;
         EvidenceId(format!("ev_{:03}", self.next_evidence_seq))
+    }
+
+    pub(crate) fn allocate_job_id(&mut self) -> String {
+        self.next_job_seq += 1;
+        format!("job_{:03}", self.next_job_seq)
+    }
+
+    pub(crate) fn allocate_export_job_id(&mut self) -> ExportJobId {
+        self.next_export_seq += 1;
+        ExportJobId(format!("exp_{:03}", self.next_export_seq))
+    }
+
+    pub fn export_jobs(&self) -> &[ExportJob] {
+        &self.export_jobs
+    }
+
+    pub(crate) fn export_job_mut(
+        &mut self,
+        id: &ExportJobId,
+    ) -> Result<&mut ExportJob, ProposalError> {
+        self.export_jobs
+            .iter_mut()
+            .find(|job| job.id == *id)
+            .ok_or_else(|| ProposalError::ExportJobNotFound(id.clone()))
     }
 
     pub(crate) fn check_freshness(
@@ -491,21 +717,24 @@ pub(crate) fn apply_edits_via_history(
     duration_us: i64,
     history: &mut EditHistory,
     operations: &[Edit],
-) -> Result<Vec<EditTarget>, ProposalError> {
+) -> Result<(Vec<EditTarget>, Vec<Edit>), ProposalError> {
     validate_operations_atomically(project, duration_us, operations)?;
     let mut targets = Vec::with_capacity(operations.len());
+    let mut inverse_edits = Vec::with_capacity(operations.len());
     for (operation_index, edit) in operations.iter().enumerate() {
         let applied = history
-            .apply(project, duration_us, edit.clone())
+            .apply_with_inverse(project, duration_us, edit.clone())
             .map_err(|error| ProposalError::ValidationFailed {
                 operation_index,
                 reason: error.to_string(),
             })?;
-        if let Some(target) = applied {
+        if let Some((target, inverse)) = applied {
             targets.push(target);
+            inverse_edits.push(inverse);
         }
     }
-    Ok(targets)
+    inverse_edits.reverse();
+    Ok((targets, inverse_edits))
 }
 
 /// Omits accept/reject methods and `&mut EditingSession` access so `meditor-mcp`
@@ -527,6 +756,9 @@ impl<'a> McpProposalService<'a> {
         "propose_edits",
         "update_proposal",
         "discard_proposal",
+        "propose_rollback",
+        "run_local_media_job",
+        "request_export",
         "verify_proposal",
         "compare_proposal_frames",
         "submit_proposal_for_review",
@@ -543,6 +775,128 @@ impl<'a> McpProposalService<'a> {
 
     pub fn current_revision(&self) -> &Revision {
         self.session.revision()
+    }
+
+    pub fn project(&self) -> &Project {
+        self.session.project()
+    }
+
+    pub fn duration_us(&self) -> i64 {
+        self.session.duration_us()
+    }
+
+    pub fn proposals(&self) -> &[Proposal] {
+        self.session.proposals()
+    }
+
+    pub fn proposal(&self, id: &ProposalId) -> Option<&Proposal> {
+        self.session.proposal(id)
+    }
+
+    pub fn history_entries(&self) -> &[HistoryEntry] {
+        self.session.history().entries()
+    }
+
+    pub fn allocate_job_id(&mut self) -> String {
+        self.session.allocate_job_id()
+    }
+
+    pub fn record_proxy(&mut self, proxy_path: PathBuf, metadata: ProxyMetadata) {
+        self.session.project.proxy = proxy_path;
+        self.session.project.proxy_metadata = Some(metadata);
+    }
+
+    pub fn record_local_transcription(&mut self, result_id: String, utterances: Vec<Caption>) {
+        self.session
+            .local_transcriptions
+            .insert(result_id, utterances);
+    }
+
+    pub fn latest_local_transcription(&self) -> Option<&[Caption]> {
+        self.session
+            .local_transcriptions
+            .values()
+            .next_back()
+            .map(Vec::as_slice)
+    }
+
+    pub fn export_jobs(&self) -> &[ExportJob] {
+        self.session.export_jobs()
+    }
+
+    pub fn request_export(
+        &mut self,
+        request: RequestExportRequest,
+    ) -> Result<&ExportJob, ProposalError> {
+        let current_rev = self.session.revision.number;
+        if request.committed_revision != current_rev {
+            return Err(ProposalError::StaleReference {
+                expected_revision: request.committed_revision,
+                current_revision: current_rev,
+                changed_targets: vec!["revision".to_owned()],
+            });
+        }
+        if request.approval_mode == ExportApprovalMode::ExportImmediately
+            && request.output_path.is_none()
+        {
+            return Err(ProposalError::ValidationFailed {
+                operation_index: 0,
+                reason: "approval_mode=\"export_immediately\" では output_path が必須です"
+                    .to_owned(),
+            });
+        }
+
+        let snapshot = ExportSnapshot::capture(
+            &self.session.project,
+            self.session.duration_us,
+            0,
+            0,
+            request.settings,
+        );
+        let id = self.session.allocate_export_job_id();
+        let resolved_settings = ResolvedExportSettings::from_export_settings(request.settings);
+        let locked_state_digest = self.session.revision.state_digest.clone();
+
+        let (status, final_output_path, error) = match request.approval_mode {
+            ExportApprovalMode::ConfirmBeforeExport => {
+                (ExportJobStatus::PendingUserApproval, None, None)
+            }
+            ExportApprovalMode::ExportImmediately => {
+                let dest = request.output_path.clone().expect("checked above");
+                match snapshot.clone().write(dest) {
+                    Ok(written) => (ExportJobStatus::Succeeded, Some(written), None),
+                    Err(err) => (ExportJobStatus::Failed, None, Some(err.to_string())),
+                }
+            }
+        };
+
+        self.session.export_jobs.push(ExportJob {
+            id,
+            locked_revision: current_rev,
+            locked_state_digest,
+            output_path: request.output_path,
+            final_output_path,
+            resolved_settings,
+            approval_mode: request.approval_mode,
+            status,
+            error,
+            snapshot,
+        });
+        Ok(self
+            .session
+            .export_jobs
+            .last()
+            .expect("just pushed export job"))
+    }
+
+    pub fn resolve_project(
+        &self,
+        proposal_id: Option<&ProposalId>,
+    ) -> Result<Project, ProposalError> {
+        match proposal_id {
+            None => Ok(self.session.project().clone()),
+            Some(id) => self.preview_proposal(id),
+        }
     }
 
     pub fn expected_digests_for(
@@ -588,8 +942,144 @@ impl<'a> McpProposalService<'a> {
             focus_timestamps_us: Vec::new(),
             reject_reason: None,
             committed_revision: None,
+            rollback_of: None,
         });
         Ok(self.session.proposals.last().expect("just pushed proposal"))
+    }
+
+    pub fn propose_rollback(
+        &mut self,
+        request: ProposeRollbackRequest,
+    ) -> Result<ProposeRollbackOutcome, ProposalError> {
+        let current_digest = self.session.revision.state_digest.clone();
+        self.session.check_freshness(
+            request.base_revision,
+            &ExpectedDigests {
+                timeline: Some(current_digest),
+                ..Default::default()
+            },
+        )?;
+        let analysis = self
+            .session
+            .history
+            .analyze_rollback(&request.target_history_entry_id)
+            .map_err(|_| {
+                ProposalError::HistoryEntryNotFound(request.target_history_entry_id.clone())
+            })?;
+
+        match request.dependency_policy {
+            RollbackPolicy::InspectOnly => Ok(ProposeRollbackOutcome {
+                analysis,
+                proposal_id: None,
+                status: "inspected",
+            }),
+            RollbackPolicy::PreserveIndependent => {
+                if !analysis.impacted_descendants.is_empty() {
+                    return Err(ProposalError::DependencyConflict {
+                        target_history_entry_id: analysis.target_history_entry_id,
+                        impacted_descendants: analysis.impacted_descendants,
+                        requires_explicit_confirmation: true,
+                    });
+                }
+                let ops = self
+                    .session
+                    .history
+                    .build_rollback_edits(&request.target_history_entry_id, false)
+                    .map_err(|err| ProposalError::ValidationFailed {
+                        operation_index: 0,
+                        reason: err.to_string(),
+                    })?;
+                validate_operations_atomically(
+                    &self.session.project,
+                    self.session.duration_us,
+                    &ops,
+                )?;
+                let id = self.session.allocate_proposal_id();
+                let expected_digests = ExpectedDigests {
+                    timeline: Some(self.session.revision.state_digest.clone()),
+                    ..Default::default()
+                };
+                self.session.proposals.push(Proposal {
+                    id: id.clone(),
+                    version: 1,
+                    base_revision: request.base_revision,
+                    expected_digests,
+                    summary: format!("差し戻し: {}", analysis.target_summary),
+                    rationale: format!(
+                        "履歴 {} ({}) の差し戻し（独立した後続変更は保持）",
+                        analysis.target_history_entry_id, analysis.target_summary
+                    ),
+                    annotation_ids: Vec::new(),
+                    operations: ops,
+                    status: ProposalStatus::Draft,
+                    evidence: None,
+                    review_note: None,
+                    focus_timestamps_us: Vec::new(),
+                    reject_reason: None,
+                    committed_revision: None,
+                    rollback_of: Some(request.target_history_entry_id),
+                });
+                Ok(ProposeRollbackOutcome {
+                    analysis,
+                    proposal_id: Some(id),
+                    status: "draft",
+                })
+            }
+            RollbackPolicy::CascadeWithConfirmation => {
+                if !analysis.impacted_descendants.is_empty() && !request.confirm_cascade {
+                    return Ok(ProposeRollbackOutcome {
+                        analysis,
+                        proposal_id: None,
+                        status: "confirmation_required",
+                    });
+                }
+                let ops = self
+                    .session
+                    .history
+                    .build_rollback_edits(&request.target_history_entry_id, true)
+                    .map_err(|err| ProposalError::ValidationFailed {
+                        operation_index: 0,
+                        reason: err.to_string(),
+                    })?;
+                validate_operations_atomically(
+                    &self.session.project,
+                    self.session.duration_us,
+                    &ops,
+                )?;
+                let id = self.session.allocate_proposal_id();
+                let expected_digests = ExpectedDigests {
+                    timeline: Some(self.session.revision.state_digest.clone()),
+                    ..Default::default()
+                };
+                self.session.proposals.push(Proposal {
+                    id: id.clone(),
+                    version: 1,
+                    base_revision: request.base_revision,
+                    expected_digests,
+                    summary: format!("依存込み差し戻し: {}", analysis.target_summary),
+                    rationale: format!(
+                        "履歴 {} ({}) および依存する後続変更 {} 件の差し戻し",
+                        analysis.target_history_entry_id,
+                        analysis.target_summary,
+                        analysis.impacted_descendants.len()
+                    ),
+                    annotation_ids: Vec::new(),
+                    operations: ops,
+                    status: ProposalStatus::Draft,
+                    evidence: None,
+                    review_note: None,
+                    focus_timestamps_us: Vec::new(),
+                    reject_reason: None,
+                    committed_revision: None,
+                    rollback_of: Some(request.target_history_entry_id),
+                });
+                Ok(ProposeRollbackOutcome {
+                    analysis,
+                    proposal_id: Some(id),
+                    status: "draft",
+                })
+            }
+        }
     }
 
     pub fn update_proposal(

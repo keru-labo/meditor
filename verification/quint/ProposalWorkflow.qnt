@@ -3,7 +3,8 @@ module ProposalWorkflow {
   type VerificationStatus = Unverified | Pass | Fail
   type Author = Ai | Human
   type AnnotationStatus = Open | Resolved
-  type ErrorCode = NoError | StaleReference | ValidationFailed | PolicyDenied
+  type ErrorCode = NoError | StaleReference | ValidationFailed | PolicyDenied | Unsupported
+  type ExportStatus = NoExport | PendingApproval | ExportSucceeded
   type LocalExecution = { job: str, host: str }
 
   type Document = {
@@ -65,6 +66,12 @@ module ProposalWorkflow {
     externalPayload: Set[str],
     prevPayload: Set[str],
     localJobs: Set[LocalExecution],
+    formatVersion: int,
+    rollbackRequiresConfirm: bool,
+    rollbackOfRevision: int,
+    lastLocalJobStatus: str,
+    exportStatus: ExportStatus,
+    exportLockedRevision: int,
     lastEvent: str,
     lastError: ErrorCode,
     ticks: int,
@@ -84,6 +91,9 @@ module ProposalWorkflow {
     "propose_edits",
     "update_proposal",
     "discard_proposal",
+    "propose_rollback",
+    "run_local_media_job",
+    "request_export",
     "verify_proposal",
     "compare_proposal_frames",
     "submit_proposal_for_review",
@@ -140,6 +150,12 @@ module ProposalWorkflow {
     externalPayload: Set(),
     prevPayload: Set(),
     localJobs: Set(),
+    formatVersion: 3,
+    rollbackRequiresConfirm: false,
+    rollbackOfRevision: 0,
+    lastLocalJobStatus: "",
+    exportStatus: NoExport,
+    exportLockedRevision: 0,
     lastEvent: "init",
     lastError: NoError,
     ticks: 0,
@@ -295,6 +311,70 @@ module ProposalWorkflow {
     advance({ ...state, localJobs: state.localJobs.union(Set(exec)) }, "local_job", NoError),
   }
 
+  action migrateLegacyProject(fromVersion) = all {
+    fromVersion == 1 or fromVersion == 2,
+    advance({ ...state, formatVersion: 3 }, "migrate", NoError),
+  }
+
+  action inspectRollbackDependency(hasDependents) =
+    advance({ ...state, rollbackRequiresConfirm: hasDependents }, "rollback_inspect", NoError)
+
+  action proposeIndependentRollback(targetRev, rolledBackDoc) = all {
+    state.proposals.length() < 3,
+    val nextId = state.proposals.length() + 1
+    val proposal = {
+      id: nextId,
+      baseRevision: state.revision,
+      expectedDigest: state.digest,
+      status: Draft,
+      verification: Unverified,
+      proposedDoc: rolledBackDoc,
+      linkedAnnotations: Set(),
+      rejectReason: "",
+      valid: true,
+      beforeTruePeakTenths: state.committed.truePeakTenths,
+      afterTruePeakTenths: rolledBackDoc.truePeakTenths,
+      beforeLufsTenths: state.committed.lufsTenths,
+      afterLufsTenths: rolledBackDoc.lufsTenths,
+      onsetDeltaMs: 0,
+    }
+    advance({
+      ...state,
+      proposals: state.proposals.append(proposal),
+      rollbackOfRevision: targetRev,
+    }, "propose_rollback", NoError),
+  }
+
+  action runLocalTranscribeJob(overlapPolicy, hasEditedConflict) =
+    if (overlapPolicy == "ask" and hasEditedConflict)
+      advance({ ...state, lastLocalJobStatus: "needs_conflict_resolution" }, "local_job", NoError)
+    else {
+      val exec = { job: "transcription", host: "local-pc" }
+      advance({
+        ...state,
+        localJobs: state.localJobs.union(Set(exec)),
+        lastLocalJobStatus: "succeeded",
+      }, "local_job", NoError)
+    }
+
+  action requestUnsupportedAudioSeparation =
+    advance({ ...state, lastLocalJobStatus: "unsupported" }, "local_job", Unsupported)
+
+  action requestExport(targetIsProposal, committedRev) =
+    if (targetIsProposal or committedRev != state.revision)
+      advance(state, "request_export", ValidationFailed)
+    else
+      advance({
+        ...state,
+        exportStatus: PendingApproval,
+        exportLockedRevision: committedRev,
+      }, "request_export", NoError)
+
+  action approveExportViaUi = all {
+    state.exportStatus == PendingApproval,
+    advance({ ...state, exportStatus: ExportSucceeded }, "approve_export", NoError),
+  }
+
   action step = if (state.ticks >= 5) state' = state else any {
     addAnnotation("sub_104", "too-early"),
     perceiveObservation("video-frame"),
@@ -324,6 +404,15 @@ module ProposalWorkflow {
     runLocalMediaJob("transcription"),
     runLocalMediaJob("speaker-identification"),
     runLocalMediaJob("audio-separation"),
+    migrateLegacyProject(1),
+    migrateLegacyProject(2),
+    inspectRollbackDependency(true),
+    runLocalTranscribeJob("ask", true),
+    runLocalTranscribeJob("keep_edited_subtitles", true),
+    requestUnsupportedAudioSeparation,
+    requestExport(true, state.revision),
+    requestExport(false, state.revision),
+    approveExportViaUi,
   }
 
   val workflowRules = all {
@@ -394,7 +483,7 @@ module ProposalWorkflow {
     .then(acceptViaUi(0))
     .expect(state.revision == 2 and state.committed.gainDb == -3 and state.committed.truePeakTenths == -11)
 
-  // BDD: mcp-editing.feature:28
+  // BDD: mcp-editing.feature:27
   run normalizeLufsVerifyTest = init
     .then(perceiveObservation("audio-loudness"))
     .then(proposeEdits(
@@ -413,7 +502,7 @@ module ProposalWorkflow {
         and state.proposals[0].afterTruePeakTenths <= -10
     )
 
-  // BDD: mcp-editing.feature:37 [45]
+  // BDD: mcp-editing.feature:36 [44]
   run nudgeForwardTest = init
     .then(humanDirectEdit({ ...state.committed, subtitleStartMs: 12600 }, "nudge+0.10"))
     .expect(
@@ -424,7 +513,7 @@ module ProposalWorkflow {
         and state.history[0].viaPipeline
     )
 
-  // BDD: mcp-editing.feature:37 [46]
+  // BDD: mcp-editing.feature:36 [45]
   run nudgeBackwardTest = init
     .then(humanDirectEdit({ ...state.committed, subtitleStartMs: 12400 }, "nudge-0.10"))
     .expect(
@@ -435,7 +524,7 @@ module ProposalWorkflow {
         and state.history[0].viaPipeline
     )
 
-  // BDD: mcp-editing.feature:48
+  // BDD: mcp-editing.feature:47
   run staleReferenceRejectedTest = init
     .then(proposeEdits(1, state.digest, { ...state.committed, subtitleText: "boss-start" }, Set(), true))
     .then(verifyProposal(0, true))
@@ -449,7 +538,7 @@ module ProposalWorkflow {
         and state.committed.subtitleText == "boss-part1"
     )
 
-  // BDD: mcp-editing.feature:56
+  // BDD: mcp-editing.feature:55
   run acceptOnlyViaUiBoundaryTest = init
     .then(proposeEdits(1, state.digest, { ...state.committed, subtitleText: "boss-start" }, Set(), true))
     .then(verifyProposal(0, true))
@@ -462,7 +551,7 @@ module ProposalWorkflow {
         and state.history.length() == 1
     )
 
-  // BDD: mcp-editing.feature:63
+  // BDD: mcp-editing.feature:62
   run rejectAndReannotateTest = init
     .then(proposeEdits(1, state.digest, { ...state.committed, subtitleStartMs: 12520 }, Set(), true))
     .then(verifyProposal(0, true))
@@ -481,7 +570,7 @@ module ProposalWorkflow {
         and state.annotations[0].target == "sub_104"
     )
 
-  // BDD: mcp-editing.feature:71 [81]
+  // BDD: mcp-editing.feature:70 [80]
   run mcpBossCutTest = init
     .then(perceiveObservation("transcription"))
     .then(proposeEdits(1, state.digest, { ...state.committed, clips: ["boss"] }, Set(), true))
@@ -490,7 +579,7 @@ module ProposalWorkflow {
     .then(acceptViaUi(0))
     .expect(state.revision == 2 and state.committed.clips == ["boss"])
 
-  // BDD: mcp-editing.feature:71 [82]
+  // BDD: mcp-editing.feature:70 [81]
   run mcpTwoHighlightsTest = init
     .then(perceiveObservation("transcription"))
     .then(proposeEdits(1, state.digest, { ...state.committed, clips: ["boss", "highlight"] }, Set(), true))
@@ -499,7 +588,7 @@ module ProposalWorkflow {
     .then(acceptViaUi(0))
     .expect(state.revision == 2 and state.committed.clips == ["boss", "highlight"])
 
-  // BDD: mcp-editing.feature:71 [83]
+  // BDD: mcp-editing.feature:70 [82]
   run mcpTrimWaitingTest = init
     .then(perceiveObservation("waveform-onset"))
     .then(proposeEdits(
@@ -514,7 +603,7 @@ module ProposalWorkflow {
     .then(acceptViaUi(0))
     .expect(state.revision == 2 and state.committed.clips == ["boss", "highlight"] and state.committed.captionsVisible)
 
-  // BDD: mcp-editing.feature:71 [84]
+  // BDD: mcp-editing.feature:70 [83]
   run mcpPortraitYellowCaptionTest = init
     .then(setFramePolicy(true))
     .then(perceiveObservation("video-frame"))
@@ -530,7 +619,7 @@ module ProposalWorkflow {
     .then(acceptViaUi(0))
     .expect(state.revision == 2 and state.committed.portrait and state.committed.yellowCaption)
 
-  // BDD: mcp-editing.feature:87
+  // BDD: mcp-editing.feature:85
   run atomicValidationFailedTest = init
     .then(proposeEdits(
       1,
@@ -546,7 +635,7 @@ module ProposalWorkflow {
         and state.proposals.length() == 0
     )
 
-  // BDD: mcp-editing.feature:94
+  // BDD: mcp-editing.feature:91
   run policyDeniedFrameTest = init
     .then(perceiveObservation("video-frame"))
     .expect(
@@ -556,7 +645,7 @@ module ProposalWorkflow {
         and state.committed == initialDoc
     )
 
-  // BDD: mcp-editing.feature:101
+  // BDD: mcp-editing.feature:98
   run localMediaJobsStayLocalTest = init
     .then(runLocalMediaJob("transcription"))
     .then(runLocalMediaJob("speaker-identification"))
@@ -566,4 +655,67 @@ module ProposalWorkflow {
         and state.localJobs.forall(exec => exec.host == "local-pc")
         and state.externalPayload == Set()
     )
+
+  // BDD: mcp-editing.feature:104
+  run legacyV1V2AutoMigrationTest = init
+    .then(migrateLegacyProject(1))
+    .expect(state.formatVersion == 3)
+    .then(migrateLegacyProject(2))
+    .expect(state.formatVersion == 3 and state.revision == 1)
+
+  // BDD: mcp-editing.feature:110
+  run multiClipRippleDeleteTest = init
+    .then(proposeEdits(
+      1,
+      state.digest,
+      { ...state.committed, clips: ["clip_h1", "clip_h2"], subtitleStartMs: 1300 },
+      Set(),
+      true
+    ))
+    .then(verifyProposal(0, true))
+    .then(submitForReview(0))
+    .then(acceptViaUi(0))
+    .expect(
+      state.revision == 2
+        and state.committed.clips == ["clip_h1", "clip_h2"]
+        and state.committed.subtitleStartMs == 1300
+        and state.history.length() == 1
+    )
+
+  // BDD: mcp-editing.feature:116
+  run dependencyAwareRollbackTest = init
+    .then(humanDirectEdit({ ...state.committed, clips: ["clip_a"] }, "add-clip"))
+    .then(humanDirectEdit({ ...state.committed, clips: ["clip_a_trimmed"] }, "trim-clip"))
+    .then(humanDirectEdit({ ...state.committed, subtitleText: "boss-part1" }, "independent-sub"))
+    .then(inspectRollbackDependency(true))
+    .expect(state.rollbackRequiresConfirm)
+    .then(proposeIndependentRollback(3, { ...state.committed, clips: ["clip_a"] }))
+    .then(verifyProposal(0, true))
+    .then(submitForReview(0))
+    .then(acceptViaUi(0))
+    .expect(
+      state.revision == 5
+        and state.committed.clips == ["clip_a"]
+        and state.committed.subtitleText == "boss-part1"
+        and state.rollbackOfRevision == 3
+    )
+
+  // BDD: mcp-editing.feature:123
+  run localTranscribeConflictAndUnsupportedSeparationTest = init
+    .then(runLocalTranscribeJob("ask", true))
+    .expect(state.lastLocalJobStatus == "needs_conflict_resolution")
+    .then(runLocalTranscribeJob("keep_edited_subtitles", true))
+    .expect(state.lastLocalJobStatus == "succeeded" and state.externalPayload == Set())
+    .then(requestUnsupportedAudioSeparation)
+    .expect(state.lastError == Unsupported and state.lastLocalJobStatus == "unsupported")
+
+  // BDD: mcp-editing.feature:130
+  run exportCommittedApprovalFlowTest = init
+    .then(proposeEdits(1, state.digest, { ...state.committed, subtitleText: "boss-start" }, Set(), true))
+    .then(requestExport(true, 1))
+    .expect(state.lastError == ValidationFailed and state.exportStatus == NoExport)
+    .then(requestExport(false, 1))
+    .expect(state.exportStatus == PendingApproval and state.exportLockedRevision == 1)
+    .then(approveExportViaUi)
+    .expect(state.exportStatus == ExportSucceeded and state.exportLockedRevision == 1)
 }

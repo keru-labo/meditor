@@ -9,7 +9,7 @@ pub mod history;
 pub mod human_review;
 pub mod project;
 pub mod proposal;
-mod sha256;
+pub mod sha256;
 pub mod subtitle_style;
 pub mod transcription;
 

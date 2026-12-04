@@ -27,3 +27,15 @@ MCP ツールは知覚、操作、確認の 3 群に分ける。AI エージェ�
 - 1 つの編集提案に含まれる複数の編集操作は、すべてがドメイン規則を満たした場合のみ成立する。1 つでも不正なら `VALIDATION_FAILED` を返し、現在の編集版を保持する。
 - 提案の前提になった編集版や対象要素が先に変更されていた場合、上書きせず `STALE_REFERENCE` で差し戻す。
 - プロジェクト単位のデータ開示ポリシーで未許可のデータ種別（映像フレーム画像など）が要求された場合、MCP 層は `POLICY_DENIED` で遮断する。自動文字起こし、話者識別、音声分離、FFmpeg による処理と書き出しはローカル PC 内で実行し、生メディアを外部へ送信しない。 [動画の書き出し](video-export.md) · [MCP 編集のシナリオ](mcp-editing.feature)
+
+## Phase 1 MVP の構成と計測仕様
+
+- `meditord` は `--project <path.json>`（または環境変数 `MEDITOR_PROJECT`）で v1/v2 プロジェクトを開き、ファイル名語幹から `project_id` を導出する。単一の `EditingSession` をローカル専用 Unix ドメインソケット（既定 `$XDG_RUNTIME_DIR/meditor.sock`、`--socket` / `MEDITOR_SOCKET` で上書き可能、パーミッション `0600`）で公開する。`meditor-mcp` は stdio JSON-RPC 2.0（MCP `2025-03-26`）を受け取り、未起動の `meditord` があればヘッドレスで自動起動して中継する。
+- `measure_audio_loudness` と `verify_proposal` の `loudness_target` は、FFmpeg の `volume` / `amix` フィルタで確定版または提案版の音声を浮動小数点で実レンダリングする。その結果に対し `loudnorm`（`print_format=json`、ITU-R BS.1770-4 / EBU R128 準拠）と `ebur128` で Integrated LUFS、True Peak、LRA、サンプルピーク、クリッピング区間を算出する。
+- `analyze_waveform_and_speech` は FFmpeg で `s16le` 16 kHz モノラル PCM へデコードし、最大 200 ビンの波形包絡、無音区間、発話立ち上がり、字幕開始ズレ（`onset_delta_us`）を算出する。`inspect_video_frame` と `compare_proposal_frames` は FFmpeg（字幕焼き込みは書き出しと同じ ASS 生成経路）で既定 640 幅 JPEG、コンタクトシート、または Before-After 並置画像を生成して MCP `image` ブロックで返す。
+
+## Phase 3 ドメイン完全拡張（v3 JSON・17 ツール）
+
+- プロジェクト形式を version 3 へ拡張し、複数クリップ・複数トラック・映像キャンバス・処理グラフ（FFmpeg ノードと接続）・継承解決付き字幕スタイル（プロジェクト既定→話者別→字幕個別）を扱う。既存の v1/v2 プロジェクトは読込時に v3 モデルへ自動マイグレーションし、保存時は原子的置換で v3 を書き出す。
+- MCP 公開ツール（`EXPOSED_TOOLS`）は DESIGN §2 の全 17 件（Phase 1 の 14 件に加え `propose_rollback`、`run_local_media_job`、`request_export`）とする。提案承認（`accept`）および書き出し承認（`human.approve_export`）は引き続きチェック用 UI 専用の人間境界に限定し、MCP には公開しない。
+- `run_local_media_job` はローカル PC 内で `transcribe`（編集済み字幕との衝突検出付き）および `generate_proxy`（素材ハッシュ・パラメータ・PTS 原点記録）を実行する。音声分離（`separate_audio`）はローカル分離バックエンドが未実装のため、結果を偽装せず構造化エラー `UNSUPPORTED` を返す。

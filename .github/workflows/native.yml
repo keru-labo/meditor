@@ -141,8 +141,8 @@ jobs:
           trap 'rm -rf "$mutation"' EXIT
           tar --exclude=rust/target -cf - rust docs/features | tar -xf - -C "$mutation"
           history="$mutation/rust/crates/meditor-core/src/history.rs"
-          if [ "$(grep -Fxc '            self.redo.clear();' "$history")" -ne 1 ]; then
-            echo "::error::Could not locate one redo-clearing statement"
+          if [ "$(grep -Fxc '            self.redo.clear();' "$history")" -lt 1 ]; then
+            echo "::error::Could not locate any redo-clearing statement"
             exit 1
           fi
           sed -i '/^            self\.redo\.clear();$/d' "$history"
