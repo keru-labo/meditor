@@ -1,4 +1,4 @@
-//! Local media jobs (`run_local_media_job`): transcription, speaker diarization, proxy generation, and honest unsupported reporting.
+//! Local media jobs (`run_local_media_job`): transcription, speaker diarization, audio source separation, and proxy generation.
 
 use crate::{
     media::{self, TimeBasis},
@@ -7,7 +7,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use meditor_core::{
     export::ffmpeg_on_path,
-    project::{Caption, ProxyMetadata, SECOND, import_srt},
+    project::{Caption, ProxyMetadata, SECOND, Track, import_srt},
     proposal::{McpProposalService, RevisionNumber},
     sha256::sha256_file,
     transcription,
@@ -18,6 +18,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env,
     ffi::OsString,
+    fs, io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::OnceLock,
@@ -52,14 +53,7 @@ pub(crate) fn handle_run_local_media_job(
         "transcribe" => run_transcribe_job(mcp, args),
         "diarize" => run_diarize_job(mcp, args),
         "generate_proxy" => run_generate_proxy_job(mcp, args),
-        "separate_audio" => ToolCallOutput::err_json(
-            ToolError::new(
-                "UNSUPPORTED",
-                "音声分離 (separate_audio) のローカルバックエンドはこの環境に実装されていないため実行できません。",
-            )
-            .with_detail("job_kind", json!("separate_audio"))
-            .with_detail("status", json!("unsupported")),
-        ),
+        "separate_audio" => run_separate_audio_job(mcp, args),
         other => ToolCallOutput::err_json(ToolError::new(
             "VALIDATION_FAILED",
             format!(
@@ -363,13 +357,13 @@ fn configure_sherpa_library_path(cmd: &mut Command, engine: &Path) {
 #[cfg(windows)]
 fn configure_sherpa_library_path(_cmd: &mut Command, _engine: &Path) {}
 
-fn run_diarize_cli(
-    engine: &Path,
-    segmentation_model: &Path,
-    embedding_model: &Path,
-    clustering: DiarizeClustering,
-    slice_wav: &Path,
-) -> Result<String> {
+fn prefixed_path_arg(prefix: &str, path: &Path) -> OsString {
+    let mut arg = OsString::from(prefix);
+    arg.push(path);
+    arg
+}
+
+fn new_sherpa_command(engine: &Path) -> Command {
     let mut cmd = Command::new(engine);
     #[cfg(windows)]
     {
@@ -377,12 +371,22 @@ fn run_diarize_cli(
         cmd.creation_flags(0x0800_0000);
     }
     configure_sherpa_library_path(&mut cmd, engine);
+    cmd
+}
 
-    let mut seg_arg = OsString::from("--segmentation.pyannote-model=");
-    seg_arg.push(segmentation_model);
-    let mut emb_arg = OsString::from("--embedding.model=");
-    emb_arg.push(embedding_model);
-    cmd.arg(seg_arg).arg(emb_arg);
+fn run_diarize_cli(
+    engine: &Path,
+    segmentation_model: &Path,
+    embedding_model: &Path,
+    clustering: DiarizeClustering,
+    slice_wav: &Path,
+) -> Result<String> {
+    let mut cmd = new_sherpa_command(engine);
+    cmd.arg(prefixed_path_arg(
+        "--segmentation.pyannote-model=",
+        segmentation_model,
+    ))
+    .arg(prefixed_path_arg("--embedding.model=", embedding_model));
 
     match clustering {
         DiarizeClustering::NumSpeakers(n) => {
@@ -407,6 +411,221 @@ fn run_diarize_cli(
         );
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn run_separate_cli(
+    engine: &Path,
+    vocals_model: &Path,
+    accompaniment_model: &Path,
+    input_wav: &Path,
+    output_vocals_wav: &Path,
+    output_accompaniment_wav: &Path,
+) -> Result<()> {
+    let mut cmd = new_sherpa_command(engine);
+    let output = cmd
+        .arg(prefixed_path_arg("--spleeter-vocals=", vocals_model))
+        .arg(prefixed_path_arg(
+            "--spleeter-accompaniment=",
+            accompaniment_model,
+        ))
+        .arg(prefixed_path_arg("--input-wav=", input_wav))
+        .arg(prefixed_path_arg("--output-vocals-wav=", output_vocals_wav))
+        .arg(prefixed_path_arg(
+            "--output-accompaniment-wav=",
+            output_accompaniment_wav,
+        ))
+        .stdin(Stdio::null())
+        .output()
+        .context("音声分離エンジンを起動できません")?;
+    if !output.status.success() {
+        bail!(
+            "音声分離エンジンの実行に失敗しました ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    ensure!(
+        output_vocals_wav.is_file() && output_accompaniment_wav.is_file(),
+        "音声分離エンジンが出力 WAV ファイルを生成しませんでした"
+    );
+    Ok(())
+}
+
+fn move_file_into_place(src: &Path, dst: &Path) -> Result<()> {
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .with_context(|| format!("出力先フォルダーを作成できません: {}", parent.display()))?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("配置用一時ファイルを作成できません: {}", parent.display()))?;
+    let mut reader = fs::File::open(src)
+        .with_context(|| format!("分離済みファイルを開けません: {}", src.display()))?;
+    io::copy(&mut reader, staged.as_file_mut()).with_context(|| {
+        format!(
+            "分離済みファイルを配置先へ書き込めません: {}",
+            dst.display()
+        )
+    })?;
+    staged
+        .persist(dst)
+        .map_err(|err| err.error)
+        .with_context(|| format!("分離済みファイルを確定できません: {}", dst.display()))?;
+    let _ = fs::remove_file(src);
+    Ok(())
+}
+
+fn run_separate_audio_job(mcp: &mut McpProposalService<'_>, args: &Value) -> ToolCallOutput {
+    let engine_path =
+        resolve_arg_or_env_path(args, "separation_engine_path", "MEDITOR_SEPARATION_CLI");
+    let vocals_model_path =
+        resolve_arg_or_env_path(args, "vocals_model_path", "MEDITOR_SEPARATION_VOCALS_MODEL");
+    let accompaniment_model_path = resolve_arg_or_env_path(
+        args,
+        "accompaniment_model_path",
+        "MEDITOR_SEPARATION_ACCOMPANIMENT_MODEL",
+    );
+
+    let (Some(engine), Some(vocals_model), Some(accompaniment_model)) =
+        (engine_path, vocals_model_path, accompaniment_model_path)
+    else {
+        return ToolCallOutput::err_json(
+            ToolError::new(
+                "UNSUPPORTED",
+                "音声分離 (separate_audio) のローカルバックエンドが未設定のため実行できません。sherpa-onnx-offline-source-separation と spleeter モデル (separation_engine_path/vocals_model_path/accompaniment_model_path または MEDITOR_SEPARATION_CLI/MEDITOR_SEPARATION_VOCALS_MODEL/MEDITOR_SEPARATION_ACCOMPANIMENT_MODEL) を設定してください。",
+            )
+            .with_detail("job_kind", json!("separate_audio"))
+            .with_detail("status", json!("unsupported")),
+        );
+    };
+
+    for (label, path) in [
+        ("音声分離エンジン", &engine),
+        ("ボーカル分離モデル", &vocals_model),
+        ("伴奏分離モデル", &accompaniment_model),
+    ] {
+        if !path.is_file() {
+            return ToolCallOutput::err_json(
+                ToolError::new(
+                    "MEDIA_UNAVAILABLE",
+                    format!("{label}が見つかりません: {}", path.display()),
+                )
+                .with_detail("job_kind", json!("separate_audio")),
+            );
+        }
+    }
+
+    let requested_output_dir = match args.get("output_dir") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.is_empty() => Some(PathBuf::from(s)),
+        Some(_) => {
+            return ToolCallOutput::err_json(ToolError::new(
+                "VALIDATION_FAILED",
+                "output_dir は空でないパス文字列で指定してください",
+            ));
+        }
+    };
+
+    let target = match resolve_audio_target(mcp, args, "音声分離") {
+        Ok(t) => t,
+        Err(err) => return ToolCallOutput::err_json(err),
+    };
+
+    let workdir = match tempfile::tempdir() {
+        Ok(d) => d,
+        Err(err) => {
+            return ToolCallOutput::err_json(ToolError::new(
+                "MEDIA_UNAVAILABLE",
+                format!("音声分離用一時フォルダーを作成できません: {err}"),
+            ));
+        }
+    };
+    let slice_wav = workdir.path().join("slice_44k_stereo.wav");
+    let tmp_vocals_wav = workdir.path().join("vocals.wav");
+    let tmp_accompaniment_wav = workdir.path().join("accompaniment.wav");
+
+    if let Err(err) = extract_stereo_44k_slice(
+        &target.source_media_path,
+        (target.src_start - target.track_offset_us).max(0),
+        (target.src_end - target.src_start).max(1),
+        &slice_wav,
+    ) {
+        return ToolCallOutput::err_json(ToolError::new("MEDIA_UNAVAILABLE", err.to_string()));
+    }
+
+    if let Err(err) = run_separate_cli(
+        &engine,
+        &vocals_model,
+        &accompaniment_model,
+        &slice_wav,
+        &tmp_vocals_wav,
+        &tmp_accompaniment_wav,
+    ) {
+        return ToolCallOutput::err_json(ToolError::new("MEDIA_UNAVAILABLE", err.to_string()));
+    }
+
+    let dest_dir = requested_output_dir.unwrap_or_else(|| {
+        target
+            .source_media_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    });
+    let source_stem = target
+        .source_media_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("audio");
+    let vocals_dest = dest_dir.join(format!("{source_stem}.vocals.wav"));
+    let accompaniment_dest = dest_dir.join(format!("{source_stem}.accompaniment.wav"));
+
+    if let Err(err) = move_file_into_place(&tmp_vocals_wav, &vocals_dest)
+        .and_then(|()| move_file_into_place(&tmp_accompaniment_wav, &accompaniment_dest))
+    {
+        return ToolCallOutput::err_json(ToolError::new("MEDIA_UNAVAILABLE", err.to_string()));
+    }
+
+    let vocals_track_name = format!("{}_vocals", target.resolved_track_label);
+    let accompaniment_track_name = format!("{}_accompaniment", target.resolved_track_label);
+    mcp.record_separated_tracks(vec![
+        Track {
+            path: vocals_dest.clone(),
+            name: vocals_track_name.clone(),
+            offset_us: target.req_start,
+            gain: 1.0,
+        },
+        Track {
+            path: accompaniment_dest.clone(),
+            name: accompaniment_track_name.clone(),
+            offset_us: target.req_start,
+            gain: 1.0,
+        },
+    ]);
+
+    let job_id = mcp.allocate_job_id();
+    ToolCallOutput::ok_json(json!({
+        "job_id": job_id,
+        "job_kind": "separate_audio",
+        "host": "local-pc",
+        "status": "succeeded",
+        "range_us": [target.req_start, target.req_end],
+        "target_track_id": target.resolved_track_label,
+        "stems": [
+            {
+                "kind": "vocals",
+                "path": vocals_dest.display().to_string(),
+                "track_name": vocals_track_name,
+            },
+            {
+                "kind": "accompaniment",
+                "path": accompaniment_dest.display().to_string(),
+                "track_name": accompaniment_track_name,
+            },
+        ],
+    }))
 }
 
 fn run_diarize_job(mcp: &mut McpProposalService<'_>, args: &Value) -> ToolCallOutput {
@@ -786,11 +1005,14 @@ fn run_generate_proxy_job(mcp: &mut McpProposalService<'_>, args: &Value) -> Too
     }))
 }
 
-fn extract_mono_16k_slice(
+fn extract_wav_slice(
     input_path: &Path,
     start_us: i64,
     duration_us: i64,
     output_wav: &Path,
+    channels: &str,
+    sample_rate: &str,
+    purpose: &str,
 ) -> Result<()> {
     let output = Command::new(ffmpeg_on_path()?)
         .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"])
@@ -805,9 +1027,9 @@ fn extract_mono_16k_slice(
         .args([
             "-vn",
             "-ac",
-            "1",
+            channels,
             "-ar",
-            "16000",
+            sample_rate,
             "-c:a",
             "pcm_s16le",
             "-f",
@@ -816,14 +1038,48 @@ fn extract_mono_16k_slice(
         .arg(output_wav)
         .stdin(Stdio::null())
         .output()
-        .context("文字起こし用 16 kHz WAV 抽出に失敗しました")?;
+        .with_context(|| format!("{purpose}抽出に失敗しました"))?;
     if !output.status.success() {
         bail!(
-            "文字起こし用音声の変換に失敗しました: {}",
+            "{purpose}の変換に失敗しました: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
     Ok(())
+}
+
+fn extract_mono_16k_slice(
+    input_path: &Path,
+    start_us: i64,
+    duration_us: i64,
+    output_wav: &Path,
+) -> Result<()> {
+    extract_wav_slice(
+        input_path,
+        start_us,
+        duration_us,
+        output_wav,
+        "1",
+        "16000",
+        "文字起こし用 16 kHz WAV",
+    )
+}
+
+fn extract_stereo_44k_slice(
+    input_path: &Path,
+    start_us: i64,
+    duration_us: i64,
+    output_wav: &Path,
+) -> Result<()> {
+    extract_wav_slice(
+        input_path,
+        start_us,
+        duration_us,
+        output_wav,
+        "2",
+        "44100",
+        "音声分離用 44.1 kHz ステレオ WAV",
+    )
 }
 
 fn generate_proxy_mp4(source: &Path, destination: &Path, width: u32, crf: u8) -> Result<()> {
@@ -892,7 +1148,6 @@ mod tests {
         project::{Project, Track},
         proposal::EditingSession,
     };
-    use std::fs;
 
     fn compile_simple_mock_whisper(dir: &Path) -> Result<PathBuf> {
         let bin = dir.join(format!("mock_whisper{}", env::consts::EXE_SUFFIX));
@@ -1439,6 +1694,423 @@ fn main() {
                 err_code(handle_run_local_media_job(&mut mcp, &bad_args)),
                 "VALIDATION_FAILED",
                 "args: {bad_args}"
+            );
+        }
+
+        Ok(())
+    }
+
+    fn compile_mock_separator(bin_dir: &Path) -> Result<PathBuf> {
+        fs::create_dir_all(bin_dir)?;
+        let bin = bin_dir.join(format!("mock_separate{}", env::consts::EXE_SUFFIX));
+        let src = bin_dir.join("mock_separate.rs");
+        fs::write(
+            &src,
+            r#"
+use std::{
+    env,
+    fs::{self, File},
+    io::Write,
+    path::Path,
+};
+
+fn read_wav_fmt(path: &Path) -> Result<(u16, u32), String> {
+    let bytes = fs::read(path).map_err(|e| format!("failed to read input wav: {e}"))?;
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("input wav is not RIFF/WAVE".into());
+    }
+    let mut pos = 12;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        pos += 8;
+        if id == b"fmt " && pos + 8 <= bytes.len() {
+            let channels = u16::from_le_bytes(bytes[pos + 2..pos + 4].try_into().unwrap());
+            let sample_rate = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap());
+            return Ok((channels, sample_rate));
+        }
+        pos = pos.saturating_add(size + (size % 2));
+    }
+    Err("fmt chunk missing in input wav".into())
+}
+
+fn write_stereo_44k_sine_wav(path: &Path, freq_hz: f64) {
+    let channels: u16 = 2;
+    let sample_rate: u32 = 44_100;
+    let bits_per_sample: u16 = 16;
+    let num_frames: u32 = 11_025;
+    let block_align = channels * (bits_per_sample / 8);
+    let byte_rate = sample_rate * u32::from(block_align);
+    let data_size = num_frames * u32::from(block_align);
+    let riff_size = 36 + data_size;
+
+    let mut file = File::create(path).expect("create stem wav");
+    file.write_all(b"RIFF").unwrap();
+    file.write_all(&riff_size.to_le_bytes()).unwrap();
+    file.write_all(b"WAVE").unwrap();
+    file.write_all(b"fmt ").unwrap();
+    file.write_all(&16u32.to_le_bytes()).unwrap();
+    file.write_all(&1u16.to_le_bytes()).unwrap();
+    file.write_all(&channels.to_le_bytes()).unwrap();
+    file.write_all(&sample_rate.to_le_bytes()).unwrap();
+    file.write_all(&byte_rate.to_le_bytes()).unwrap();
+    file.write_all(&block_align.to_le_bytes()).unwrap();
+    file.write_all(&bits_per_sample.to_le_bytes()).unwrap();
+    file.write_all(b"data").unwrap();
+    file.write_all(&data_size.to_le_bytes()).unwrap();
+
+    for i in 0..num_frames {
+        let t = f64::from(i) / f64::from(sample_rate);
+        let sample = ((2.0 * std::f64::consts::PI * freq_hz * t).sin() * 10_000.0) as i16;
+        let bytes = sample.to_le_bytes();
+        file.write_all(&bytes).unwrap();
+        file.write_all(&bytes).unwrap();
+    }
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let find_flag = |prefix: &str| -> Option<String> {
+        args.iter()
+            .find_map(|a| a.strip_prefix(prefix).map(str::to_owned))
+    };
+
+    let Some(vocals_model) = find_flag("--spleeter-vocals=") else {
+        eprintln!("missing --spleeter-vocals=: {args:?}");
+        std::process::exit(2);
+    };
+    let Some(accomp_model) = find_flag("--spleeter-accompaniment=") else {
+        eprintln!("missing --spleeter-accompaniment=: {args:?}");
+        std::process::exit(2);
+    };
+    let Some(input_wav) = find_flag("--input-wav=") else {
+        eprintln!("missing --input-wav=: {args:?}");
+        std::process::exit(2);
+    };
+    let Some(out_vocals) = find_flag("--output-vocals-wav=") else {
+        eprintln!("missing --output-vocals-wav=: {args:?}");
+        std::process::exit(2);
+    };
+    let Some(out_accomp) = find_flag("--output-accompaniment-wav=") else {
+        eprintln!("missing --output-accompaniment-wav=: {args:?}");
+        std::process::exit(2);
+    };
+
+    if !Path::new(&vocals_model).is_file() || !Path::new(&accomp_model).is_file() {
+        eprintln!("model path missing");
+        std::process::exit(3);
+    }
+    match read_wav_fmt(Path::new(&input_wav)) {
+        Ok((2, 44_100)) => {}
+        Ok((ch, sr)) => {
+            eprintln!("expected 44100 Hz stereo wav, got {sr} Hz {ch} ch");
+            std::process::exit(4);
+        }
+        Err(msg) => {
+            eprintln!("{msg}");
+            std::process::exit(4);
+        }
+    }
+
+    let exe = env::current_exe().unwrap();
+    #[cfg(not(windows))]
+    {
+        if let Some(lib_dir) = exe
+            .parent()
+            .and_then(Path::parent)
+            .map(|r| r.join("lib"))
+            .filter(|p| p.is_dir())
+        {
+            let ld = env::var_os("LD_LIBRARY_PATH").unwrap_or_default();
+            let first = env::split_paths(&ld).next();
+            if first.as_deref() != Some(lib_dir.as_path()) {
+                eprintln!(
+                    "expected LD_LIBRARY_PATH to start with {}, got {:?}",
+                    lib_dir.display(),
+                    ld
+                );
+                std::process::exit(5);
+            }
+        }
+    }
+
+    let _ = fs::write(exe.with_extension("last_args"), args.join("\n"));
+    write_stereo_44k_sine_wav(Path::new(&out_vocals), 440.0);
+    write_stereo_44k_sine_wav(Path::new(&out_accomp), 880.0);
+}
+"#,
+        )?;
+        let out = Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+            .args(["--edition", "2024"])
+            .arg(&src)
+            .arg("-o")
+            .arg(&bin)
+            .output()?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(bin)
+    }
+
+    #[test]
+    fn separate_audio_generates_stems_registers_tracks_and_replaces_idempotently() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (video, wav) = make_media_fixture(dir.path())?;
+
+        let sherpa_root = dir.path().join("sherpa");
+        let sherpa_bin = sherpa_root.join("bin");
+        let sherpa_lib = sherpa_root.join("lib");
+        fs::create_dir_all(&sherpa_lib)?;
+        let sep_engine = compile_mock_separator(&sherpa_bin)?;
+        let vocals_model = dir.path().join("vocals.onnx");
+        let accomp_model = dir.path().join("accompaniment.onnx");
+        fs::write(&vocals_model, b"mock-vocals")?;
+        fs::write(&accomp_model, b"mock-accomp")?;
+
+        let project = Project::new(
+            video,
+            vec![Track {
+                path: wav,
+                name: "voice".into(),
+                offset_us: 0,
+                gain: 1.0,
+            }],
+        )?;
+        let mut session = EditingSession::new(project, 3 * SECOND);
+        let mut mcp = McpProposalService::new(&mut session);
+
+        // 1. Separate with explicit output_dir and timeline range_us
+        let custom_out_dir = dir.path().join("stems_out");
+        let sep = handle_run_local_media_job(
+            &mut mcp,
+            &json!({
+                "job_kind": "separate_audio",
+                "target_track_id": "voice",
+                "range_us": [500_000, 2_500_000],
+                "separation_engine_path": sep_engine.to_str().unwrap(),
+                "vocals_model_path": vocals_model.to_str().unwrap(),
+                "accompaniment_model_path": accomp_model.to_str().unwrap(),
+                "output_dir": custom_out_dir.to_str().unwrap()
+            }),
+        );
+        assert!(
+            !sep.is_error,
+            "separate_audio failed: {}",
+            sep.content[0]["text"]
+        );
+        let sep_json: Value = serde_json::from_str(sep.content[0]["text"].as_str().unwrap())?;
+        assert!(sep_json["job_id"].as_str().is_some());
+        assert_eq!(sep_json["job_kind"], "separate_audio");
+        assert_eq!(sep_json["host"], "local-pc");
+        assert_eq!(sep_json["status"], "succeeded");
+        assert_eq!(sep_json["target_track_id"], "voice");
+        assert_eq!(sep_json["range_us"], json!([500_000, 2_500_000]));
+
+        let expected_vocals = custom_out_dir.join("voice.vocals.wav");
+        let expected_accomp = custom_out_dir.join("voice.accompaniment.wav");
+        let stems = sep_json["stems"].as_array().unwrap();
+        assert_eq!(stems.len(), 2);
+        assert_eq!(stems[0]["kind"], "vocals");
+        assert_eq!(stems[0]["path"], expected_vocals.display().to_string());
+        assert_eq!(stems[0]["track_name"], "voice_vocals");
+        assert_eq!(stems[1]["kind"], "accompaniment");
+        assert_eq!(stems[1]["path"], expected_accomp.display().to_string());
+        assert_eq!(stems[1]["track_name"], "voice_accompaniment");
+
+        // Verify both stem files exist and are valid 44.1 kHz stereo WAVs readable by hound
+        for stem_path in [&expected_vocals, &expected_accomp] {
+            let mut reader = hound::WavReader::open(stem_path)?;
+            let spec = reader.spec();
+            assert_eq!(spec.channels, 2);
+            assert_eq!(spec.sample_rate, 44_100);
+            assert_eq!(spec.bits_per_sample, 16);
+            assert!(reader.samples::<i16>().count() > 0);
+        }
+
+        // Verify spleeter CLI flags were passed and output went to a temp directory before move
+        let cli_args = fs::read_to_string(sep_engine.with_extension("last_args"))?;
+        let arg_lines: Vec<&str> = cli_args.lines().collect();
+        assert!(
+            arg_lines.contains(&format!("--spleeter-vocals={}", vocals_model.display()).as_str()),
+            "args: {cli_args}"
+        );
+        assert!(
+            arg_lines
+                .contains(&format!("--spleeter-accompaniment={}", accomp_model.display()).as_str()),
+            "args: {cli_args}"
+        );
+        let out_vocals_arg = arg_lines
+            .iter()
+            .find_map(|l| l.strip_prefix("--output-vocals-wav="))
+            .expect("--output-vocals-wav= flag");
+        let out_accomp_arg = arg_lines
+            .iter()
+            .find_map(|l| l.strip_prefix("--output-accompaniment-wav="))
+            .expect("--output-accompaniment-wav= flag");
+        assert_ne!(Path::new(out_vocals_arg), expected_vocals.as_path());
+        assert_ne!(Path::new(out_accomp_arg), expected_accomp.as_path());
+
+        // Verify 2 tracks registered on the project with expected names, offset_us, and gain
+        assert_eq!(mcp.project().audio.len(), 3);
+        let vocals_track = mcp
+            .project()
+            .audio
+            .iter()
+            .find(|t| t.name == "voice_vocals")
+            .expect("voice_vocals track");
+        assert_eq!(vocals_track.path, expected_vocals);
+        assert_eq!(vocals_track.offset_us, 500_000);
+        assert_eq!(vocals_track.gain, 1.0);
+        let accomp_track = mcp
+            .project()
+            .audio
+            .iter()
+            .find(|t| t.name == "voice_accompaniment")
+            .expect("voice_accompaniment track");
+        assert_eq!(accomp_track.path, expected_accomp);
+        assert_eq!(accomp_track.offset_us, 500_000);
+        assert_eq!(accomp_track.gain, 1.0);
+        assert_eq!(
+            mcp.current_revision().state_digest,
+            meditor_core::proposal::compute_state_digest(mcp.project())
+        );
+
+        // 2. Re-run without output_dir (default = source media parent) and a new range_us -> idempotent replacement
+        let rerun = handle_run_local_media_job(
+            &mut mcp,
+            &json!({
+                "job_kind": "separate_audio",
+                "target_track_id": "voice",
+                "range_us": [1_000_000, 2_500_000],
+                "separation_engine_path": sep_engine.to_str().unwrap(),
+                "vocals_model_path": vocals_model.to_str().unwrap(),
+                "accompaniment_model_path": accomp_model.to_str().unwrap()
+            }),
+        );
+        assert!(
+            !rerun.is_error,
+            "separate_audio rerun failed: {}",
+            rerun.content[0]["text"]
+        );
+        let default_vocals = dir.path().join("voice.vocals.wav");
+        let default_accomp = dir.path().join("voice.accompaniment.wav");
+        assert!(default_vocals.is_file());
+        assert!(default_accomp.is_file());
+        assert_eq!(mcp.project().audio.len(), 3);
+        let vocals_track_2 = mcp
+            .project()
+            .audio
+            .iter()
+            .find(|t| t.name == "voice_vocals")
+            .expect("voice_vocals track replaced");
+        assert_eq!(vocals_track_2.path, default_vocals);
+        assert_eq!(vocals_track_2.offset_us, 1_000_000);
+        let accomp_track_2 = mcp
+            .project()
+            .audio
+            .iter()
+            .find(|t| t.name == "voice_accompaniment")
+            .expect("voice_accompaniment track replaced");
+        assert_eq!(accomp_track_2.path, default_accomp);
+        assert_eq!(accomp_track_2.offset_us, 1_000_000);
+
+        Ok(())
+    }
+
+    #[test]
+    fn separate_audio_returns_structured_errors_for_unconfigured_and_missing_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (video, wav) = make_media_fixture(dir.path())?;
+        let sep_engine = compile_mock_separator(dir.path())?;
+        let vocals_model = dir.path().join("vocals.onnx");
+        let accomp_model = dir.path().join("accompaniment.onnx");
+        fs::write(&vocals_model, b"mock-vocals")?;
+        fs::write(&accomp_model, b"mock-accomp")?;
+
+        let project = Project::new(
+            video,
+            vec![Track {
+                path: wav,
+                name: "voice".into(),
+                offset_us: 0,
+                gain: 1.0,
+            }],
+        )?;
+        let mut session = EditingSession::new(project, 3 * SECOND);
+        let mut mcp = McpProposalService::new(&mut session);
+
+        let parse_err = |out: ToolCallOutput| -> Value {
+            assert!(
+                out.is_error,
+                "expected error, got: {}",
+                out.content[0]["text"]
+            );
+            serde_json::from_str(out.content[0]["text"].as_str().unwrap()).unwrap()
+        };
+
+        // 1. Unconfigured -> UNSUPPORTED with configuration guidance
+        let unconf = parse_err(handle_run_local_media_job(
+            &mut mcp,
+            &json!({ "job_kind": "separate_audio" }),
+        ));
+        assert_eq!(unconf["error"]["code"], "UNSUPPORTED");
+        assert_eq!(unconf["error"]["status"], "unsupported");
+        let msg = unconf["error"]["message"].as_str().unwrap();
+        assert!(msg.contains("separation_engine_path"), "message: {msg}");
+        assert!(msg.contains("MEDITOR_SEPARATION_CLI"), "message: {msg}");
+
+        let partial = parse_err(handle_run_local_media_job(
+            &mut mcp,
+            &json!({
+                "job_kind": "separate_audio",
+                "separation_engine_path": sep_engine.to_str().unwrap()
+            }),
+        ));
+        assert_eq!(partial["error"]["code"], "UNSUPPORTED");
+
+        // 2. Configured paths that do not exist -> MEDIA_UNAVAILABLE
+        let missing = dir.path().join("does_not_exist");
+        for args in [
+            json!({
+                "job_kind": "separate_audio",
+                "separation_engine_path": missing.to_str().unwrap(),
+                "vocals_model_path": vocals_model.to_str().unwrap(),
+                "accompaniment_model_path": accomp_model.to_str().unwrap()
+            }),
+            json!({
+                "job_kind": "separate_audio",
+                "separation_engine_path": sep_engine.to_str().unwrap(),
+                "vocals_model_path": missing.to_str().unwrap(),
+                "accompaniment_model_path": accomp_model.to_str().unwrap()
+            }),
+            json!({
+                "job_kind": "separate_audio",
+                "separation_engine_path": sep_engine.to_str().unwrap(),
+                "vocals_model_path": vocals_model.to_str().unwrap(),
+                "accompaniment_model_path": missing.to_str().unwrap()
+            }),
+        ] {
+            let err = parse_err(handle_run_local_media_job(&mut mcp, &args));
+            assert_eq!(err["error"]["code"], "MEDIA_UNAVAILABLE", "args: {args}");
+        }
+
+        // 3. Invalid output_dir -> VALIDATION_FAILED
+        for bad_output_dir in [json!(""), json!(123)] {
+            let err = parse_err(handle_run_local_media_job(
+                &mut mcp,
+                &json!({
+                    "job_kind": "separate_audio",
+                    "separation_engine_path": sep_engine.to_str().unwrap(),
+                    "vocals_model_path": vocals_model.to_str().unwrap(),
+                    "accompaniment_model_path": accomp_model.to_str().unwrap(),
+                    "output_dir": bad_output_dir
+                }),
+            ));
+            assert_eq!(
+                err["error"]["code"], "VALIDATION_FAILED",
+                "output_dir: {bad_output_dir}"
             );
         }
 

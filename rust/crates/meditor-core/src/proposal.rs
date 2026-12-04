@@ -808,6 +808,23 @@ impl<'a> McpProposalService<'a> {
         self.session.project.proxy_metadata = Some(metadata);
     }
 
+    pub fn record_separated_tracks(&mut self, tracks: Vec<Track>) {
+        for track in tracks {
+            if let Some(existing) = self
+                .session
+                .project
+                .audio
+                .iter_mut()
+                .find(|existing| existing.name == track.name)
+            {
+                *existing = track;
+            } else {
+                self.session.project.audio.push(track);
+            }
+        }
+        self.session.revision.state_digest = compute_state_digest(&self.session.project);
+    }
+
     pub fn record_local_transcription(&mut self, result_id: String, utterances: Vec<Caption>) {
         self.session.latest_local_transcription_id = Some(result_id.clone());
         self.session
@@ -1211,5 +1228,83 @@ impl<'a> McpProposalService<'a> {
         self.session
             .proposal(id)
             .ok_or_else(|| ProposalError::ProposalNotFound(id.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::SECOND;
+
+    #[test]
+    fn record_separated_tracks_inserts_replaces_idempotently_and_syncs_digest() {
+        let project = Project::new(
+            "recording.mp4".into(),
+            vec![Track {
+                path: "voice.wav".into(),
+                name: "voice".into(),
+                offset_us: 0,
+                gain: 1.0,
+            }],
+        )
+        .unwrap();
+        let mut session = EditingSession::new(project, 10 * SECOND);
+        let initial_rev = session.revision().number;
+        let initial_digest = session.revision().state_digest.clone();
+
+        let mut mcp = McpProposalService::new(&mut session);
+        mcp.record_separated_tracks(vec![
+            Track {
+                path: "voice.vocals.wav".into(),
+                name: "voice_vocals".into(),
+                offset_us: 500_000,
+                gain: 1.0,
+            },
+            Track {
+                path: "voice.accompaniment.wav".into(),
+                name: "voice_accompaniment".into(),
+                offset_us: 500_000,
+                gain: 1.0,
+            },
+        ]);
+
+        assert_eq!(mcp.current_revision().number, initial_rev);
+        assert_ne!(mcp.current_revision().state_digest, initial_digest);
+        assert_eq!(
+            mcp.current_revision().state_digest,
+            compute_state_digest(mcp.project())
+        );
+        assert_eq!(mcp.project().audio.len(), 3);
+
+        mcp.record_separated_tracks(vec![
+            Track {
+                path: "out/voice.vocals.wav".into(),
+                name: "voice_vocals".into(),
+                offset_us: 1_000_000,
+                gain: 1.0,
+            },
+            Track {
+                path: "out/voice.accompaniment.wav".into(),
+                name: "voice_accompaniment".into(),
+                offset_us: 1_000_000,
+                gain: 1.0,
+            },
+        ]);
+
+        assert_eq!(mcp.project().audio.len(), 3);
+        assert_eq!(
+            mcp.project().audio[1].path,
+            PathBuf::from("out/voice.vocals.wav")
+        );
+        assert_eq!(mcp.project().audio[1].offset_us, 1_000_000);
+        assert_eq!(
+            mcp.project().audio[2].path,
+            PathBuf::from("out/voice.accompaniment.wav")
+        );
+        assert_eq!(mcp.project().audio[2].offset_us, 1_000_000);
+        assert_eq!(
+            mcp.current_revision().state_digest,
+            compute_state_digest(mcp.project())
+        );
     }
 }
