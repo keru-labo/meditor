@@ -29,7 +29,7 @@ const FEATURE: &str = "docs/features/mcp-editing.feature";
 const DURATION: i64 = 60 * SECOND;
 const SUBTITLE_ID: &str = "sub_104";
 
-const PLANNED: [(&str, usize); 5] = [
+const PLANNED: [(&str, usize); 4] = [
     (
         "プレビューの字幕注釈から発話立ち上がりを計測して修正提案を確定する",
         1,
@@ -42,10 +42,6 @@ const PLANNED: [(&str, usize); 5] = [
     (
         "外部エージェントが MCP 経由で実況動画の構成と処理を編集提案する",
         4,
-    ),
-    (
-        "文字起こし・話者識別と音声分離を PC 内で実行し生メディアを外部へ送らない",
-        1,
     ),
 ];
 
@@ -106,8 +102,8 @@ fn mcp_bdd() -> Result<()> {
         "unexpected @planned scenarios: {planned:?}"
     );
     ensure!(
-        executed == 11,
-        "expected 11 executable mcp-editing scenarios, executed {executed}"
+        executed == 12,
+        "expected 12 executable mcp-editing scenarios, executed {executed}"
     );
     Ok(())
 }
@@ -197,6 +193,207 @@ fn main() {
         String::from_utf8_lossy(&out.stderr)
     );
     Ok(bin)
+}
+
+fn compile_bdd_mock_diarizer(dir: &Path) -> Result<PathBuf> {
+    let bin = dir.join(format!("bdd_mock_diarize{}", env::consts::EXE_SUFFIX));
+    let src = dir.join("bdd_mock_diarize.rs");
+    fs::write(
+        &src,
+        r#"
+use std::{env, path::Path};
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let has_seg = args.iter().any(|a| a.starts_with("--segmentation.pyannote-model="));
+    let has_emb = args.iter().any(|a| a.starts_with("--embedding.model="));
+    if !has_seg || !has_emb {
+        eprintln!("missing required model flags: {args:?}");
+        std::process::exit(2);
+    }
+    let wav = args.last().expect("wav positional arg");
+    if !Path::new(wav).is_file() {
+        eprintln!("wav missing: {wav}");
+        std::process::exit(3);
+    }
+    println!("OfflineSpeakerDiarizationConfig(segmentation=..., clustering=...)");
+    println!("Started");
+    println!("0.100 -- 1.000 speaker_00");
+    println!("1.400 -- 2.500 speaker_01");
+}
+"#,
+    )?;
+    let out = Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .args(["--edition", "2024"])
+        .arg(&src)
+        .arg("-o")
+        .arg(&bin)
+        .output()?;
+    ensure!(
+        out.status.success(),
+        "failed to compile mock diarizer: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(bin)
+}
+
+fn compile_bdd_mock_separator(dir: &Path) -> Result<PathBuf> {
+    let bin = dir.join(format!("bdd_mock_separate{}", env::consts::EXE_SUFFIX));
+    let src = dir.join("bdd_mock_separate.rs");
+    fs::write(
+        &src,
+        r#"
+use std::{
+    env,
+    fs::{self, File},
+    io::Write,
+    path::Path,
+};
+
+fn write_stereo_44k_sine_wav(path: &Path, freq_hz: f64) {
+    let channels: u16 = 2;
+    let sample_rate: u32 = 44_100;
+    let bits_per_sample: u16 = 16;
+    let num_frames: u32 = 11_025;
+    let block_align = channels * (bits_per_sample / 8);
+    let byte_rate = sample_rate * u32::from(block_align);
+    let data_size = num_frames * u32::from(block_align);
+    let riff_size = 36 + data_size;
+
+    let mut file = File::create(path).expect("create stem wav");
+    file.write_all(b"RIFF").unwrap();
+    file.write_all(&riff_size.to_le_bytes()).unwrap();
+    file.write_all(b"WAVE").unwrap();
+    file.write_all(b"fmt ").unwrap();
+    file.write_all(&16u32.to_le_bytes()).unwrap();
+    file.write_all(&1u16.to_le_bytes()).unwrap();
+    file.write_all(&channels.to_le_bytes()).unwrap();
+    file.write_all(&sample_rate.to_le_bytes()).unwrap();
+    file.write_all(&byte_rate.to_le_bytes()).unwrap();
+    file.write_all(&block_align.to_le_bytes()).unwrap();
+    file.write_all(&bits_per_sample.to_le_bytes()).unwrap();
+    file.write_all(b"data").unwrap();
+    file.write_all(&data_size.to_le_bytes()).unwrap();
+
+    for i in 0..num_frames {
+        let t = f64::from(i) / f64::from(sample_rate);
+        let sample = ((2.0 * std::f64::consts::PI * freq_hz * t).sin() * 10_000.0) as i16;
+        let bytes = sample.to_le_bytes();
+        file.write_all(&bytes).unwrap();
+        file.write_all(&bytes).unwrap();
+    }
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let find_flag = |prefix: &str| -> Option<String> {
+        args.iter()
+            .find_map(|a| a.strip_prefix(prefix).map(str::to_owned))
+    };
+    let Some(vocals_model) = find_flag("--spleeter-vocals=") else {
+        eprintln!("missing --spleeter-vocals=: {args:?}");
+        std::process::exit(2);
+    };
+    let Some(accomp_model) = find_flag("--spleeter-accompaniment=") else {
+        eprintln!("missing --spleeter-accompaniment=: {args:?}");
+        std::process::exit(2);
+    };
+    let Some(input_wav) = find_flag("--input-wav=") else {
+        eprintln!("missing --input-wav=: {args:?}");
+        std::process::exit(2);
+    };
+    let Some(out_vocals) = find_flag("--output-vocals-wav=") else {
+        eprintln!("missing --output-vocals-wav=: {args:?}");
+        std::process::exit(2);
+    };
+    let Some(out_accomp) = find_flag("--output-accompaniment-wav=") else {
+        eprintln!("missing --output-accompaniment-wav=: {args:?}");
+        std::process::exit(2);
+    };
+    if !Path::new(&vocals_model).is_file() || !Path::new(&accomp_model).is_file() {
+        eprintln!("separation model missing");
+        std::process::exit(3);
+    }
+    let bytes = fs::read(&input_wav).expect("read input wav");
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        eprintln!("input wav is not RIFF/WAVE");
+        std::process::exit(4);
+    }
+    write_stereo_44k_sine_wav(Path::new(&out_vocals), 440.0);
+    write_stereo_44k_sine_wav(Path::new(&out_accomp), 880.0);
+}
+"#,
+    )?;
+    let out = Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .args(["--edition", "2024"])
+        .arg(&src)
+        .arg("-o")
+        .arg(&bin)
+        .output()?;
+    ensure!(
+        out.status.success(),
+        "failed to compile mock separator: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(bin)
+}
+
+struct LocalMediaMockEnv {
+    whisper_bin: PathBuf,
+    whisper_model: PathBuf,
+    diarize_bin: PathBuf,
+    seg_model: PathBuf,
+    emb_model: PathBuf,
+    separate_bin: PathBuf,
+    vocals_model: PathBuf,
+    accomp_model: PathBuf,
+}
+
+struct LocalMediaJobRuns {
+    transcribe: (ToolCallOutput, Value),
+    diarize: (ToolCallOutput, Value),
+    separate: (ToolCallOutput, Value),
+}
+
+fn assert_no_external_urls_or_destinations(value: &Value, label: &str) -> Result<()> {
+    const EXTERNAL_SCHEMES: [&str; 8] = [
+        "http://", "https://", "ws://", "wss://", "ftp://", "s3://", "gs://", "data:",
+    ];
+    const DESTINATION_KEYS: [&str; 5] = [
+        "upload_url",
+        "remote_url",
+        "endpoint",
+        "destination_url",
+        "external_url",
+    ];
+    match value {
+        Value::String(s) => {
+            let lower = s.to_ascii_lowercase();
+            for scheme in EXTERNAL_SCHEMES {
+                ensure!(
+                    !lower.contains(scheme),
+                    "{label} unexpectedly contained external URL scheme {scheme}: {s}"
+                );
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                assert_no_external_urls_or_destinations(item, label)?;
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                let lower_key = k.to_ascii_lowercase();
+                ensure!(
+                    !DESTINATION_KEYS.contains(&lower_key.as_str()),
+                    "{label} unexpectedly contained destination field {k}"
+                );
+                assert_no_external_urls_or_destinations(v, label)?;
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+    Ok(())
 }
 
 fn create_media_daemon_session_with(
@@ -380,6 +577,8 @@ fn run_case(steps: &[&Step], case: &Case<'_>, placeholder: &Regex) -> Result<()>
     let mut last_rollback_json: Option<Value> = None;
     let mut mock_whisper_bin: Option<PathBuf> = None;
     let mut mock_whisper_model: Option<PathBuf> = None;
+    let mut local_media_env: Option<LocalMediaMockEnv> = None;
+    let mut local_media_runs: Option<LocalMediaJobRuns> = None;
     let mut last_transcribe_json: Option<Value> = None;
     let mut last_separate_out: Option<ToolCallOutput> = None;
     let mut export_mp4_path: Option<PathBuf> = None;
@@ -1260,6 +1459,210 @@ fn run_case(steps: &[&Step], case: &Case<'_>, placeholder: &Regex) -> Result<()>
                     "rollback history entry must link rollback_of={trim_id}, got {:?}",
                     latest.rollback_of
                 );
+            }
+            "実況動画と混合音声があるプロジェクトがある" => {
+                let (dir, d) =
+                    create_media_daemon_session(false, false, DataDisclosurePolicy::default())?;
+                let whisper_bin = compile_bdd_mock_whisper(dir.path())?;
+                let whisper_model = dir.path().join("mock_whisper.bin");
+                fs::write(&whisper_model, b"mock-whisper-model")?;
+                let diarize_bin = compile_bdd_mock_diarizer(dir.path())?;
+                let seg_model = dir.path().join("mock_seg.onnx");
+                let emb_model = dir.path().join("mock_emb.onnx");
+                fs::write(&seg_model, b"mock-seg-model")?;
+                fs::write(&emb_model, b"mock-emb-model")?;
+                let separate_bin = compile_bdd_mock_separator(dir.path())?;
+                let vocals_model = dir.path().join("mock_vocals.onnx");
+                let accomp_model = dir.path().join("mock_accomp.onnx");
+                fs::write(&vocals_model, b"mock-vocals-model")?;
+                fs::write(&accomp_model, b"mock-accomp-model")?;
+                local_media_env = Some(LocalMediaMockEnv {
+                    whisper_bin,
+                    whisper_model,
+                    diarize_bin,
+                    seg_model,
+                    emb_model,
+                    separate_bin,
+                    vocals_model,
+                    accomp_model,
+                });
+                _temp_dir = Some(dir);
+                daemon = Some(d);
+            }
+            "ローカルメディア処理として自動文字起こし、話者識別、音声分離を実行する" =>
+            {
+                let d = daemon.as_mut().context("daemon not initialized")?;
+                let env_paths = local_media_env
+                    .as_ref()
+                    .context("local media mock environment missing")?;
+                let tr_out = d.handle_mcp_tool_call(
+                    "run_local_media_job",
+                    &json!({
+                        "base_revision": 1,
+                        "job_kind": "transcribe",
+                        "target_track_id": "track_voice_a",
+                        "range_us": [0, 3 * SECOND],
+                        "overlap_policy": "ask",
+                        "engine_path": env_paths.whisper_bin.to_str().unwrap(),
+                        "model_path": env_paths.whisper_model.to_str().unwrap()
+                    }),
+                );
+                ensure!(!tr_out.is_error, "transcribe failed: {:?}", tr_out.content);
+                let tr_json = parse_tool_json(&tr_out)?;
+
+                let diarize_out = d.handle_mcp_tool_call(
+                    "run_local_media_job",
+                    &json!({
+                        "base_revision": 1,
+                        "job_kind": "diarize",
+                        "target_track_id": "track_voice_a",
+                        "range_us": [0, 3 * SECOND],
+                        "num_speakers": 2,
+                        "diarize_engine_path": env_paths.diarize_bin.to_str().unwrap(),
+                        "segmentation_model_path": env_paths.seg_model.to_str().unwrap(),
+                        "embedding_model_path": env_paths.emb_model.to_str().unwrap()
+                    }),
+                );
+                ensure!(
+                    !diarize_out.is_error,
+                    "diarize failed: {:?}",
+                    diarize_out.content
+                );
+                let diarize_json = parse_tool_json(&diarize_out)?;
+
+                let sep_out = d.handle_mcp_tool_call(
+                    "run_local_media_job",
+                    &json!({
+                        "base_revision": 1,
+                        "job_kind": "separate_audio",
+                        "target_track_id": "track_voice_a",
+                        "range_us": [0, 3 * SECOND],
+                        "separation_engine_path": env_paths.separate_bin.to_str().unwrap(),
+                        "vocals_model_path": env_paths.vocals_model.to_str().unwrap(),
+                        "accompaniment_model_path": env_paths.accomp_model.to_str().unwrap()
+                    }),
+                );
+                ensure!(
+                    !sep_out.is_error,
+                    "separate_audio failed: {:?}",
+                    sep_out.content
+                );
+                let sep_json = parse_tool_json(&sep_out)?;
+
+                local_media_runs = Some(LocalMediaJobRuns {
+                    transcribe: (tr_out, tr_json),
+                    diarize: (diarize_out, diarize_json),
+                    separate: (sep_out, sep_json),
+                });
+            }
+            "それらの処理はローカル PC 内で実行される" => {
+                let runs = local_media_runs
+                    .as_ref()
+                    .context("local media job outputs missing")?;
+                let d = daemon.as_ref().context("daemon not initialized")?;
+
+                for (expected_kind, (_, payload)) in [
+                    ("transcribe", &runs.transcribe),
+                    ("diarize", &runs.diarize),
+                    ("separate_audio", &runs.separate),
+                ] {
+                    ensure!(
+                        payload["job_kind"] == expected_kind,
+                        "expected job_kind {expected_kind}, got {payload}"
+                    );
+                    ensure!(
+                        payload["host"] == "local-pc",
+                        "expected host local-pc for {expected_kind}, got {payload}"
+                    );
+                    ensure!(
+                        payload["status"] == "succeeded",
+                        "expected status succeeded for {expected_kind}, got {payload}"
+                    );
+                }
+
+                let tr_utterances = runs.transcribe.1["generated_utterances"]
+                    .as_array()
+                    .context("transcribe generated_utterances missing")?;
+                ensure!(
+                    tr_utterances.len() == 2,
+                    "expected 2 transcribed utterances, got {}",
+                    tr_utterances.len()
+                );
+
+                ensure!(
+                    runs.diarize.1["speaker_count"] == 2,
+                    "expected 2 speakers from diarize, got {}",
+                    runs.diarize.1
+                );
+                let diarized_utts = runs.diarize.1["generated_utterances"]
+                    .as_array()
+                    .context("diarize generated_utterances missing")?;
+                ensure!(
+                    diarized_utts.len() == 2
+                        && diarized_utts[0]["speaker"] == "speaker_00"
+                        && diarized_utts[1]["speaker"] == "speaker_01",
+                    "expected 2 distinct speakers assigned to utterances, got {diarized_utts:?}"
+                );
+
+                let stems = runs.separate.1["stems"]
+                    .as_array()
+                    .context("separate_audio stems missing")?;
+                ensure!(
+                    stems.len() == 2,
+                    "expected 2 separated stems, got {}",
+                    stems.len()
+                );
+                for stem in stems {
+                    let path = stem["path"].as_str().context("stem path missing")?;
+                    ensure!(
+                        Path::new(path).is_file(),
+                        "separated stem file missing: {path}"
+                    );
+                }
+                let track_names: Vec<&str> = d
+                    .session
+                    .project()
+                    .audio
+                    .iter()
+                    .map(|t| t.name.as_str())
+                    .collect();
+                ensure!(
+                    track_names.contains(&"track_voice_a_vocals")
+                        && track_names.contains(&"track_voice_a_accompaniment"),
+                    "separated stem tracks not registered: {track_names:?}"
+                );
+            }
+            "生の映像ファイルや音声ファイルは外部 AI エージェントへ送信されない" =>
+            {
+                let runs = local_media_runs
+                    .as_ref()
+                    .context("local media job outputs missing")?;
+                let root = _temp_dir.as_ref().context("temp dir missing")?.path();
+
+                for (label, (out, payload)) in [
+                    ("transcribe", &runs.transcribe),
+                    ("diarize", &runs.diarize),
+                    ("separate_audio", &runs.separate),
+                ] {
+                    ensure!(
+                        out.content.iter().all(|block| block["type"] == "text"),
+                        "{label} output must contain only text metadata blocks, got {:?}",
+                        out.content
+                    );
+                    assert_no_external_urls_or_destinations(payload, label)?;
+                }
+
+                let stems = runs.separate.1["stems"]
+                    .as_array()
+                    .context("separate_audio stems missing")?;
+                for stem in stems {
+                    let path_str = stem["path"].as_str().context("stem path missing")?;
+                    let path = Path::new(path_str);
+                    ensure!(
+                        path.is_absolute() && path.starts_with(root) && path.is_file(),
+                        "stem path must be a local file inside the workspace temp dir, got {path_str}"
+                    );
+                }
             }
             "話者音声トラックと人手で編集済みの字幕があるプロジェクトがある" =>
             {
