@@ -543,6 +543,7 @@ pub struct EditingSession {
     pub(crate) proposals: Vec<Proposal>,
     pub(crate) annotations: Vec<Annotation>,
     pub(crate) local_transcriptions: BTreeMap<String, Vec<Caption>>,
+    pub(crate) latest_local_transcription_id: Option<String>,
     pub(crate) export_jobs: Vec<ExportJob>,
     next_proposal_seq: u64,
     next_annotation_seq: u64,
@@ -569,6 +570,7 @@ impl EditingSession {
             proposals: Vec::new(),
             annotations: Vec::new(),
             local_transcriptions: BTreeMap::new(),
+            latest_local_transcription_id: None,
             export_jobs: Vec::new(),
             next_proposal_seq: 0,
             next_annotation_seq: 0,
@@ -807,6 +809,7 @@ impl<'a> McpProposalService<'a> {
     }
 
     pub fn record_local_transcription(&mut self, result_id: String, utterances: Vec<Caption>) {
+        self.session.latest_local_transcription_id = Some(result_id.clone());
         self.session
             .local_transcriptions
             .insert(result_id, utterances);
@@ -814,9 +817,9 @@ impl<'a> McpProposalService<'a> {
 
     pub fn latest_local_transcription(&self) -> Option<&[Caption]> {
         self.session
-            .local_transcriptions
-            .values()
-            .next_back()
+            .latest_local_transcription_id
+            .as_deref()
+            .and_then(|id| self.session.local_transcriptions.get(id))
             .map(Vec::as_slice)
     }
 
