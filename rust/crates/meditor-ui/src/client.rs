@@ -1,9 +1,7 @@
 //! Typed JSON-RPC client and daemon auto-spawn helper for `meditor-ui`.
 
 use crate::audio_out::PcmChunk;
-#[cfg(unix)]
-use anyhow::Context;
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use meditor_core::{
     history::Edit,
@@ -12,22 +10,16 @@ use meditor_core::{
         ResolvedExportSettings, VerificationStatus,
     },
 };
-#[cfg(not(unix))]
-use meditord::rpc::UNSUPPORTED_TRANSPORT_ERROR;
-#[cfg(unix)]
-use meditord::rpc::call_unix_rpc;
-use meditord::rpc::{RpcResponse, resolve_socket_path};
+use meditord::rpc::{
+    RpcResponse, call_rpc, ensure_transport_supported, resolve_pipe_name, resolve_socket_path,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     env,
     path::{Path, PathBuf},
-    process::Child,
-};
-#[cfg(unix)]
-use std::{
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -88,19 +80,57 @@ impl UnixDaemonTransport {
 impl DaemonTransport for UnixDaemonTransport {
     #[cfg(unix)]
     fn call(&self, method: &str, params: Value) -> Result<RpcResponse> {
-        call_unix_rpc(&self.socket_path, method, params)
+        call_rpc(&self.socket_path, method, params)
     }
 
     #[cfg(not(unix))]
     fn call(&self, _method: &str, _params: Value) -> Result<RpcResponse> {
-        bail!(UNSUPPORTED_TRANSPORT_ERROR)
+        bail!("UnixDaemonTransport is only available on Unix platforms")
     }
 }
 
-/// Returns `Ok(Some(child))` if this call spawned `meditord`, or `Ok(None)` if it was already running.
+#[derive(Clone, Debug)]
+pub struct WindowsDaemonTransport {
+    socket_path: PathBuf,
+}
+
+impl WindowsDaemonTransport {
+    pub fn new(socket_path: PathBuf) -> Self {
+        Self { socket_path }
+    }
+
+    pub fn pipe_name(&self) -> String {
+        resolve_pipe_name(&self.socket_path)
+    }
+}
+
+impl DaemonTransport for WindowsDaemonTransport {
+    #[cfg(windows)]
+    fn call(&self, method: &str, params: Value) -> Result<RpcResponse> {
+        call_rpc(&self.socket_path, method, params)
+    }
+
+    #[cfg(not(windows))]
+    fn call(&self, _method: &str, _params: Value) -> Result<RpcResponse> {
+        bail!("WindowsDaemonTransport is only available on Windows")
+    }
+}
+
 #[cfg(unix)]
+pub type PlatformDaemonTransport = UnixDaemonTransport;
+#[cfg(windows)]
+pub type PlatformDaemonTransport = WindowsDaemonTransport;
+#[cfg(not(any(unix, windows)))]
+pub type PlatformDaemonTransport = UnixDaemonTransport;
+
+pub fn default_daemon_transport(socket_path: PathBuf) -> PlatformDaemonTransport {
+    PlatformDaemonTransport::new(socket_path)
+}
+
+/// Returns `Ok(Some(child))` if this call spawned `meditord`, or `Ok(None)` if it was already running.
 pub fn ensure_daemon_running(config: &DaemonConfig) -> Result<Option<Child>> {
-    if call_unix_rpc(&config.socket_path, "daemon.ping", json!({})).is_ok() {
+    ensure_transport_supported()?;
+    if call_rpc(&config.socket_path, "daemon.ping", json!({})).is_ok() {
         return Ok(None);
     }
 
@@ -125,9 +155,9 @@ pub fn ensure_daemon_running(config: &DaemonConfig) -> Result<Option<Child>> {
         .spawn()
         .with_context(|| format!("meditord を自動起動できません ({})", daemon_bin.display()))?;
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
-        if call_unix_rpc(&config.socket_path, "daemon.ping", json!({})).is_ok() {
+        if call_rpc(&config.socket_path, "daemon.ping", json!({})).is_ok() {
             return Ok(Some(child));
         }
         if let Some(status) = child.try_wait()? {
@@ -144,12 +174,6 @@ pub fn ensure_daemon_running(config: &DaemonConfig) -> Result<Option<Child>> {
     )
 }
 
-#[cfg(not(unix))]
-pub fn ensure_daemon_running(_config: &DaemonConfig) -> Result<Option<Child>> {
-    bail!(UNSUPPORTED_TRANSPORT_ERROR)
-}
-
-#[cfg(unix)]
 fn resolve_daemon_bin(explicit: Option<&Path>) -> PathBuf {
     if let Some(path) = explicit {
         return path.to_path_buf();
@@ -929,5 +953,13 @@ mod tests {
             .inspect_video_frame(&TargetSpec::Committed, 0, 640)
             .unwrap();
         assert_eq!(fetched.meta.revision, 1);
+    }
+
+    #[test]
+    fn windows_transport_derives_pipe_name_and_factory_constructs_platform_transport() {
+        let endpoint = PathBuf::from("/tmp/meditor-ui-test.sock");
+        let win_transport = WindowsDaemonTransport::new(endpoint.clone());
+        assert_eq!(win_transport.pipe_name(), resolve_pipe_name(&endpoint));
+        let _platform: PlatformDaemonTransport = default_daemon_transport(endpoint);
     }
 }

@@ -1,6 +1,9 @@
 use anyhow::{Context, Result, bail, ensure};
 use meditor_ui::{
-    client::{DaemonClient, DaemonConfig, UnixDaemonTransport, ensure_daemon_running},
+    client::{
+        DaemonClient, DaemonConfig, PlatformDaemonTransport, default_daemon_transport,
+        ensure_daemon_running,
+    },
     controller::UiController,
     frame::DecodedFrame,
     model::{
@@ -109,7 +112,7 @@ fn decoded_frame_to_slint_image(frame: &DecodedFrame) -> Image {
     Image::from_rgba8(buf)
 }
 
-fn sync_window(ui: &CheckWindow, ctrl: &UiController<UnixDaemonTransport>) {
+fn sync_window(ui: &CheckWindow, ctrl: &UiController<PlatformDaemonTransport>) {
     let st = ctrl.state();
     ui.set_connected(st.connection == ConnectionStatus::Connected);
     ui.set_project_name(SharedString::from(st.project_name.as_str()));
@@ -340,8 +343,8 @@ fn sync_window(ui: &CheckWindow, ctrl: &UiController<UnixDaemonTransport>) {
     }
 }
 
-fn bind_callbacks(ui: &CheckWindow, ctrl: &Rc<RefCell<UiController<UnixDaemonTransport>>>) {
-    let attach = |res: Result<()>, c: &mut UiController<UnixDaemonTransport>| {
+fn bind_callbacks(ui: &CheckWindow, ctrl: &Rc<RefCell<UiController<PlatformDaemonTransport>>>) {
+    let attach = |res: Result<()>, c: &mut UiController<PlatformDaemonTransport>| {
         if let Err(err) = res {
             c.state_mut().error_message = Some(format!("{err:#}"));
         } else {
@@ -588,7 +591,7 @@ impl Platform for HeadlessSoftwarePlatform {
 
 fn run_smoke_test(config: &DaemonConfig) -> Result<()> {
     let mut spawned = ensure_daemon_running(config)?;
-    let transport = UnixDaemonTransport::new(config.socket_path.clone());
+    let transport = default_daemon_transport(config.socket_path.clone());
     let mut ctrl = UiController::new(DaemonClient::new(transport));
 
     let outcome = (|| -> Result<()> {
@@ -697,7 +700,7 @@ fn main() -> Result<()> {
         .map_err(anyhow::Error::msg)?;
     let ui = CheckWindow::new().map_err(anyhow::Error::msg)?;
 
-    let transport = UnixDaemonTransport::new(launch.config.socket_path.clone());
+    let transport = default_daemon_transport(launch.config.socket_path.clone());
     let mut initial_ctrl = match &spawned {
         Ok(_) => UiController::new(DaemonClient::new(transport)),
         Err(err) => UiController::disconnected(DaemonClient::new(transport), format!("{err:#}")),
