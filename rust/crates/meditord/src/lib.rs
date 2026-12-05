@@ -12,8 +12,10 @@ pub(crate) mod ops;
 pub mod rpc;
 pub mod tools;
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 use crate::rpc::UNSUPPORTED_TRANSPORT_ERROR;
+#[cfg(any(unix, windows))]
+use crate::rpc::{RpcListener, RpcStream};
 use crate::{
     cache::SessionRuntime,
     media::{VideoProbeInfo, probe_video_info},
@@ -23,9 +25,9 @@ use crate::{
     },
     tools::{ToolCallOutput, ToolError},
 };
-#[cfg(unix)]
-use anyhow::Context;
-use anyhow::{Result, bail, ensure};
+#[cfg(not(any(unix, windows)))]
+use anyhow::bail;
+use anyhow::{Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use meditor_core::{
     history::Edit,
@@ -37,16 +39,8 @@ use meditor_core::{
     },
 };
 use serde_json::{Value, json};
-#[cfg(unix)]
-use std::{
-    fs,
-    io::{BufRead, BufReader, Write},
-    os::unix::{
-        fs::PermissionsExt,
-        net::{UnixListener, UnixStream},
-    },
-    thread,
-};
+#[cfg(any(unix, windows))]
+use std::thread;
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -127,22 +121,22 @@ pub fn derive_project_id(path: &Path) -> String {
 
 pub struct DaemonHandle {
     pub socket_path: PathBuf,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     shutdown: Arc<AtomicBool>,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     join: Option<thread::JoinHandle<()>>,
 }
 
 impl DaemonHandle {
     pub fn stop(&mut self) {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             self.shutdown.store(true, Ordering::SeqCst);
-            let _ = UnixStream::connect(&self.socket_path);
+            RpcListener::wake(&self.socket_path);
             if let Some(handle) = self.join.take() {
                 let _ = handle.join();
             }
-            let _ = fs::remove_file(&self.socket_path);
+            RpcListener::cleanup(&self.socket_path);
         }
     }
 }
@@ -153,9 +147,9 @@ impl Drop for DaemonHandle {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn spawn_daemon(state: LoadedDaemonSession, socket_path: PathBuf) -> Result<DaemonHandle> {
-    let listener = bind_unix_socket(&socket_path)?;
+    let listener = RpcListener::bind(&socket_path)?;
     let shared = Arc::new(Mutex::new(state));
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_loop = Arc::clone(&shutdown);
@@ -172,71 +166,46 @@ pub fn spawn_daemon(state: LoadedDaemonSession, socket_path: PathBuf) -> Result<
     })
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn spawn_daemon(_state: LoadedDaemonSession, _socket_path: PathBuf) -> Result<DaemonHandle> {
     bail!(UNSUPPORTED_TRANSPORT_ERROR)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn run_daemon_blocking(state: LoadedDaemonSession, socket_path: &Path) -> Result<()> {
-    let listener = bind_unix_socket(socket_path)?;
+    let listener = RpcListener::bind(socket_path)?;
     let shared = Arc::new(Mutex::new(state));
     let shutdown = Arc::new(AtomicBool::new(false));
     serve_listener(listener, shared, shutdown, socket_path);
-    let _ = fs::remove_file(socket_path);
+    RpcListener::cleanup(socket_path);
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn run_daemon_blocking(_state: LoadedDaemonSession, _socket_path: &Path) -> Result<()> {
     bail!(UNSUPPORTED_TRANSPORT_ERROR)
 }
 
-#[cfg(unix)]
-fn bind_unix_socket(socket_path: &Path) -> Result<UnixListener> {
-    if let Some(parent) = socket_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    if socket_path.exists() {
-        if UnixStream::connect(socket_path).is_ok() {
-            bail!(
-                "別の meditord インスタンスが既に稼働しています ({})",
-                socket_path.display()
-            );
-        }
-        fs::remove_file(socket_path).with_context(|| {
-            format!(
-                "古いソケットファイルを削除できません ({})",
-                socket_path.display()
-            )
-        })?;
-    }
-    let listener = UnixListener::bind(socket_path).with_context(|| {
-        format!(
-            "Unix ソケットをバインドできません ({})",
-            socket_path.display()
-        )
-    })?;
-    fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))?;
-    Ok(listener)
-}
-
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn serve_listener(
-    listener: UnixListener,
+    listener: RpcListener,
     shared: Arc<Mutex<LoadedDaemonSession>>,
     shutdown: Arc<AtomicBool>,
     socket_path: &Path,
 ) {
-    for incoming in listener.incoming() {
+    loop {
         if shutdown.load(Ordering::SeqCst) {
             break;
         }
-        let Ok(stream) = incoming else {
+        let Ok(stream) = listener.accept() else {
+            if shutdown.load(Ordering::SeqCst) {
+                break;
+            }
             continue;
         };
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
         let state = Arc::clone(&shared);
         let flag = Arc::clone(&shutdown);
         let sock = socket_path.to_path_buf();
@@ -246,43 +215,39 @@ fn serve_listener(
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn handle_connection(
-    stream: UnixStream,
+    stream: RpcStream,
     shared: Arc<Mutex<LoadedDaemonSession>>,
     shutdown: Arc<AtomicBool>,
     socket_path: &Path,
 ) -> Result<()> {
-    let mut writer = stream.try_clone()?;
-    let reader = BufReader::new(stream);
-    for line_result in reader.lines() {
-        let line = line_result?;
+    let (mut reader, mut writer) = stream.into_split();
+    while let Some(line) = reader.read_line()? {
         if line.trim().is_empty() {
             continue;
         }
-        let response = handle_rpc_line(&line, &shared, &shutdown, socket_path);
+        let response = handle_rpc_line(&line, &shared, &shutdown);
         if let Some(resp) = response {
-            let mut encoded = serde_json::to_string(&resp)?;
-            encoded.push('\n');
-            writer.write_all(encoded.as_bytes())?;
-            writer.flush()?;
+            let encoded = serde_json::to_string(&resp)?;
+            writer.write_line(&encoded)?;
         }
         if shutdown.load(Ordering::SeqCst) {
+            RpcListener::wake(socket_path);
             break;
         }
     }
     Ok(())
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 fn handle_rpc_line(
     line: &str,
     shared: &Arc<Mutex<LoadedDaemonSession>>,
     shutdown: &Arc<AtomicBool>,
-    socket_path: &Path,
 ) -> Option<RpcResponse> {
     match serde_json::from_str::<RpcRequest>(line) {
-        Ok(req) => dispatch_rpc(req, shared, shutdown, socket_path),
+        Ok(req) => dispatch_rpc(req, shared, shutdown),
         Err(err) => Some(RpcResponse::err(
             Value::Null,
             PARSE_ERROR,
@@ -292,12 +257,11 @@ fn handle_rpc_line(
     }
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 fn dispatch_rpc(
     req: RpcRequest,
     shared: &Arc<Mutex<LoadedDaemonSession>>,
     shutdown: &Arc<AtomicBool>,
-    socket_path: &Path,
 ) -> Option<RpcResponse> {
     let id = req.id?;
     if req.jsonrpc != JSONRPC_VERSION {
@@ -325,10 +289,6 @@ fn dispatch_rpc(
         }
         "daemon.shutdown" => {
             shutdown.store(true, Ordering::SeqCst);
-            #[cfg(unix)]
-            let _ = UnixStream::connect(socket_path);
-            #[cfg(not(unix))]
-            let _ = socket_path;
             Some(RpcResponse::ok(id, json!({ "ok": true })))
         }
         "daemon.policy.get" => {
@@ -667,7 +627,7 @@ pub fn validate_project_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 fn serialize_export_job_for_ui(job: &ExportJob) -> Value {
     json!({
         "export_job_id": job.id.0,
@@ -685,7 +645,7 @@ fn serialize_export_job_for_ui(job: &ExportJob) -> Value {
     })
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 fn serialize_proposal_for_ui(proposal: &Proposal, committed: &Project, clip: ClipRange) -> Value {
     let changes: Vec<Value> = proposal
         .operations
@@ -727,7 +687,7 @@ fn serialize_proposal_for_ui(proposal: &Proposal, committed: &Project, clip: Cli
     })
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 fn describe_edit_change(
     operation_index: usize,
     edit: &Edit,
@@ -1417,6 +1377,37 @@ mod tests {
             serde_json::from_str(imm_res["content"][0]["text"].as_str().unwrap())?;
         assert_eq!(imm_json["status"], "succeeded");
         assert!(imm_mp4.is_file());
+
+        handle.stop();
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rpc_stream_supports_persistent_calls_and_rejects_duplicate_daemon() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let project_path = create_test_fixture(dir.path())?;
+        let socket_path = dir.path().join("persistent.sock");
+        let state =
+            LoadedDaemonSession::open(&project_path, None, DataDisclosurePolicy::default())?;
+        let mut handle = spawn_daemon(state, socket_path.clone())?;
+
+        let dup_state =
+            LoadedDaemonSession::open(&project_path, None, DataDisclosurePolicy::default())?;
+        let dup_err = spawn_daemon(dup_state, socket_path.clone())
+            .err()
+            .expect("second daemon on same endpoint must fail");
+        assert!(dup_err.to_string().contains("既に稼働しています"));
+
+        let mut stream = RpcStream::connect(&socket_path)?;
+        let ping1 = stream.call("daemon.ping", json!({}))?;
+        assert_eq!(ping1.result.unwrap()["ok"], true);
+        let ping2 = stream.call("daemon.ping", json!({}))?;
+        assert_eq!(ping2.result.unwrap()["revision"], 1);
+        drop(stream);
+
+        let via_call_rpc = crate::rpc::call_rpc(&socket_path, "daemon.ping", json!({}))?;
+        assert_eq!(via_call_rpc.result.unwrap()["ok"], true);
 
         handle.stop();
         Ok(())

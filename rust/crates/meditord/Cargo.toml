@@ -13,6 +13,9 @@ serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = { version = "=1.0.154", features = ["raw_value"] }
 tempfile = "=3.27.0"
 
+[target.'cfg(windows)'.dependencies]
+interprocess = "=2.4.11"
+
 [dev-dependencies]
 hound = "=3.5.1"
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
