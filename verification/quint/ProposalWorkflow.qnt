@@ -444,7 +444,7 @@ module ProposalWorkflow {
     ),
   }
 
-  // BDD: mcp-editing.feature:6
+  // BDD: mcp-editing.feature:5
   run subtitleAnnotationToAcceptTest = init
     .then(addAnnotation("sub_104", "start-too-early"))
     .expect(state.annotations.length() == 1 and state.annotations[0].attachedContext and state.annotations[0].status == Open)
@@ -461,7 +461,7 @@ module ProposalWorkflow {
         and state.annotations[0].status == Resolved
     )
 
-  // BDD: mcp-editing.feature:18
+  // BDD: mcp-editing.feature:17
   run waveformClippingGainVerifyTest = init
     .then(addAnnotation("track_voice_a:12.5-13.6", "voice-clipping"))
     .expect(state.annotations[0].attachedContext)
@@ -483,7 +483,7 @@ module ProposalWorkflow {
     .then(acceptViaUi(0))
     .expect(state.revision == 2 and state.committed.gainDb == -3 and state.committed.truePeakTenths == -11)
 
-  // BDD: mcp-editing.feature:27
+  // BDD: mcp-editing.feature:26
   run normalizeLufsVerifyTest = init
     .then(perceiveObservation("audio-loudness"))
     .then(proposeEdits(
@@ -502,7 +502,7 @@ module ProposalWorkflow {
         and state.proposals[0].afterTruePeakTenths <= -10
     )
 
-  // BDD: mcp-editing.feature:36 [44]
+  // BDD: mcp-editing.feature:34 [42]
   run nudgeForwardTest = init
     .then(humanDirectEdit({ ...state.committed, subtitleStartMs: 12600 }, "nudge+0.10"))
     .expect(
@@ -513,7 +513,7 @@ module ProposalWorkflow {
         and state.history[0].viaPipeline
     )
 
-  // BDD: mcp-editing.feature:36 [45]
+  // BDD: mcp-editing.feature:34 [43]
   run nudgeBackwardTest = init
     .then(humanDirectEdit({ ...state.committed, subtitleStartMs: 12400 }, "nudge-0.10"))
     .expect(
@@ -524,7 +524,7 @@ module ProposalWorkflow {
         and state.history[0].viaPipeline
     )
 
-  // BDD: mcp-editing.feature:47
+  // BDD: mcp-editing.feature:45
   run staleReferenceRejectedTest = init
     .then(proposeEdits(1, state.digest, { ...state.committed, subtitleText: "boss-start" }, Set(), true))
     .then(verifyProposal(0, true))
@@ -538,7 +538,7 @@ module ProposalWorkflow {
         and state.committed.subtitleText == "boss-part1"
     )
 
-  // BDD: mcp-editing.feature:55
+  // BDD: mcp-editing.feature:53
   run acceptOnlyViaUiBoundaryTest = init
     .then(proposeEdits(1, state.digest, { ...state.committed, subtitleText: "boss-start" }, Set(), true))
     .then(verifyProposal(0, true))
@@ -551,7 +551,7 @@ module ProposalWorkflow {
         and state.history.length() == 1
     )
 
-  // BDD: mcp-editing.feature:62
+  // BDD: mcp-editing.feature:60
   run rejectAndReannotateTest = init
     .then(proposeEdits(1, state.digest, { ...state.committed, subtitleStartMs: 12520 }, Set(), true))
     .then(verifyProposal(0, true))
@@ -570,7 +570,7 @@ module ProposalWorkflow {
         and state.annotations[0].target == "sub_104"
     )
 
-  // BDD: mcp-editing.feature:70 [80]
+  // BDD: mcp-editing.feature:67 [77]
   run mcpBossCutTest = init
     .then(perceiveObservation("transcription"))
     .then(proposeEdits(1, state.digest, { ...state.committed, clips: ["boss"] }, Set(), true))
@@ -579,7 +579,7 @@ module ProposalWorkflow {
     .then(acceptViaUi(0))
     .expect(state.revision == 2 and state.committed.clips == ["boss"])
 
-  // BDD: mcp-editing.feature:70 [81]
+  // BDD: mcp-editing.feature:67 [78]
   run mcpTwoHighlightsTest = init
     .then(perceiveObservation("transcription"))
     .then(proposeEdits(1, state.digest, { ...state.committed, clips: ["boss", "highlight"] }, Set(), true))
@@ -588,7 +588,7 @@ module ProposalWorkflow {
     .then(acceptViaUi(0))
     .expect(state.revision == 2 and state.committed.clips == ["boss", "highlight"])
 
-  // BDD: mcp-editing.feature:70 [82]
+  // BDD: mcp-editing.feature:67 [79]
   run mcpTrimWaitingTest = init
     .then(perceiveObservation("waveform-onset"))
     .then(proposeEdits(
@@ -603,7 +603,7 @@ module ProposalWorkflow {
     .then(acceptViaUi(0))
     .expect(state.revision == 2 and state.committed.clips == ["boss", "highlight"] and state.committed.captionsVisible)
 
-  // BDD: mcp-editing.feature:70 [83]
+  // BDD: mcp-editing.feature:67 [80]
   run mcpPortraitYellowCaptionTest = init
     .then(setFramePolicy(true))
     .then(perceiveObservation("video-frame"))
@@ -619,7 +619,7 @@ module ProposalWorkflow {
     .then(acceptViaUi(0))
     .expect(state.revision == 2 and state.committed.portrait and state.committed.yellowCaption)
 
-  // BDD: mcp-editing.feature:85
+  // BDD: mcp-editing.feature:82
   run atomicValidationFailedTest = init
     .then(proposeEdits(
       1,
@@ -635,7 +635,7 @@ module ProposalWorkflow {
         and state.proposals.length() == 0
     )
 
-  // BDD: mcp-editing.feature:91
+  // BDD: mcp-editing.feature:88
   run policyDeniedFrameTest = init
     .then(perceiveObservation("video-frame"))
     .expect(
@@ -645,7 +645,7 @@ module ProposalWorkflow {
         and state.committed == initialDoc
     )
 
-  // BDD: mcp-editing.feature:97
+  // BDD: mcp-editing.feature:94
   run localMediaJobsStayLocalTest = init
     .then(runLocalMediaJob("transcription"))
     .then(runLocalMediaJob("speaker-identification"))
@@ -656,14 +656,14 @@ module ProposalWorkflow {
         and state.externalPayload == Set()
     )
 
-  // BDD: mcp-editing.feature:103
+  // BDD: mcp-editing.feature:100
   run legacyV1V2AutoMigrationTest = init
     .then(migrateLegacyProject(1))
     .expect(state.formatVersion == 3)
     .then(migrateLegacyProject(2))
     .expect(state.formatVersion == 3 and state.revision == 1)
 
-  // BDD: mcp-editing.feature:109
+  // BDD: mcp-editing.feature:106
   run multiClipRippleDeleteTest = init
     .then(proposeEdits(
       1,
@@ -682,7 +682,7 @@ module ProposalWorkflow {
         and state.history.length() == 1
     )
 
-  // BDD: mcp-editing.feature:115
+  // BDD: mcp-editing.feature:112
   run dependencyAwareRollbackTest = init
     .then(humanDirectEdit({ ...state.committed, clips: ["clip_a"] }, "add-clip"))
     .then(humanDirectEdit({ ...state.committed, clips: ["clip_a_trimmed"] }, "trim-clip"))
@@ -700,7 +700,7 @@ module ProposalWorkflow {
         and state.rollbackOfRevision == 3
     )
 
-  // BDD: mcp-editing.feature:122
+  // BDD: mcp-editing.feature:119
   run localTranscribeConflictAndUnsupportedSeparationTest = init
     .then(runLocalTranscribeJob("ask", true))
     .expect(state.lastLocalJobStatus == "needs_conflict_resolution")
@@ -709,7 +709,7 @@ module ProposalWorkflow {
     .then(requestUnsupportedAudioSeparation)
     .expect(state.lastError == Unsupported and state.lastLocalJobStatus == "unsupported")
 
-  // BDD: mcp-editing.feature:129
+  // BDD: mcp-editing.feature:126
   run exportCommittedApprovalFlowTest = init
     .then(proposeEdits(1, state.digest, { ...state.committed, subtitleText: "boss-start" }, Set(), true))
     .then(requestExport(true, 1))
