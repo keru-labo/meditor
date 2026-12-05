@@ -1,12 +1,13 @@
-//! Runs the mcp-editing Gherkin feature against `meditor-core` and `meditord`.
+//! Runs the mcp-editing Gherkin feature against `meditor-core`, `meditord`, and `meditor-ui`.
 
 use anyhow::{Context, Result, bail, ensure};
 use gherkin::{Feature, GherkinEnv, Scenario, Step, StepType};
+use i_slint_backend_testing::{ElementHandle, ElementRoot};
 use meditor_core::{
     export::ffmpeg_on_path,
-    history::Edit,
+    history::{ChangeActor, Edit},
     human_review::{AcceptOutcome, HumanReviewController},
-    project::{Caption, ClipRange, Project, SECOND, Track},
+    project::{CanvasAspect, CanvasFitMode, Caption, ClipRange, Project, SECOND, Track},
     proposal::{
         AnnotationId, AnnotationStatus, AnnotationTarget, DataDisclosurePolicy, EditingSession,
         ExportJobId, ExportJobStatus, McpProposalService, ProposalError, ProposalId,
@@ -14,14 +15,37 @@ use meditor_core::{
         VerificationStatus, linear_gain_to_db,
     },
 };
-use meditord::{LoadedDaemonSession, tools::ToolCallOutput};
+use meditor_ui::{
+    client::{DaemonClient, PlatformDaemonTransport, TargetSpec, default_daemon_transport},
+    controller::UiController,
+    frame::decode_base64_image,
+    model::AttachedContextView,
+    window::{CheckWindow, bind_callbacks, sync_window},
+};
+use meditord::{
+    DaemonHandle, LoadedDaemonSession,
+    notifications::{
+        ANNOTATION_REQUEST_NOTIFICATION_METHOD, EVENT_KIND_ANNOTATION_ADDED,
+        SUBSCRIBE_ANNOTATION_REQUESTS_RPC,
+    },
+    rpc::{RpcStream, call_rpc},
+    spawn_daemon,
+    tools::ToolCallOutput,
+};
 use regex::Regex;
 use serde_json::{Value, json};
+use slint::{
+    ComponentHandle, LogicalPosition, Model, PhysicalSize, SharedString,
+    platform::{PointerEventButton, WindowEvent},
+};
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
     env, fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    rc::Rc,
+    sync::Once,
 };
 use tempfile::TempDir;
 
@@ -29,21 +53,12 @@ const FEATURE: &str = "docs/features/mcp-editing.feature";
 const DURATION: i64 = 60 * SECOND;
 const SUBTITLE_ID: &str = "sub_104";
 
-const PLANNED: [(&str, usize); 4] = [
-    (
-        "プレビューの字幕注釈から発話立ち上がりを計測して修正提案を確定する",
-        1,
-    ),
-    (
-        "波形区間選択の注釈から音割れを計測してゲイン調整を検証する",
-        1,
-    ),
-    ("微調整バーで字幕の表示時刻を直接操作して作業履歴に残す", 2),
-    (
-        "外部エージェントが MCP 経由で実況動画の構成と処理を編集提案する",
-        4,
-    ),
-];
+static SLINT_TESTING_INIT: Once = Once::new();
+
+const PLANNED: [(&str, usize); 1] = [(
+    "波形区間選択の注釈から音割れを計測してゲイン調整を検証する",
+    1,
+)];
 
 #[test]
 fn mcp_bdd() -> Result<()> {
@@ -102,8 +117,8 @@ fn mcp_bdd() -> Result<()> {
         "unexpected @planned scenarios: {planned:?}"
     );
     ensure!(
-        executed == 12,
-        "expected 12 executable mcp-editing scenarios, executed {executed}"
+        executed == 19,
+        "expected 19 executable mcp-editing scenarios, executed {executed}"
     );
     Ok(())
 }
@@ -549,6 +564,205 @@ fn stage_verified_caption_proposal(
     Ok(proposal_id)
 }
 
+struct UiBddHarness {
+    ui: CheckWindow,
+    ctrl: Rc<RefCell<UiController<PlatformDaemonTransport>>>,
+    agent_notifications: Option<RpcStream>,
+    daemon: DaemonHandle,
+    socket_path: PathBuf,
+    _dir: TempDir,
+}
+
+impl UiBddHarness {
+    fn open(
+        dir: TempDir,
+        project_path: &Path,
+        project_id: &str,
+        subscribe_notifications: bool,
+    ) -> Result<Self> {
+        SLINT_TESTING_INIT.call_once(i_slint_backend_testing::init_no_event_loop);
+
+        let socket_path = dir.path().join(format!("{project_id}.sock"));
+        let state = LoadedDaemonSession::open(
+            project_path,
+            Some(project_id.to_owned()),
+            DataDisclosurePolicy::default(),
+        )?;
+        let daemon = spawn_daemon(state, socket_path.clone())?;
+
+        let agent_notifications = if subscribe_notifications {
+            let mut stream = RpcStream::connect(&socket_path)?;
+            let resp = stream.call(SUBSCRIBE_ANNOTATION_REQUESTS_RPC, json!({}))?;
+            ensure!(
+                resp.error.is_none(),
+                "subscribe_annotation_requests failed: {:?}",
+                resp.error
+            );
+            Some(stream)
+        } else {
+            None
+        };
+
+        let ui = CheckWindow::new().map_err(anyhow::Error::msg)?;
+        ui.window().set_size(PhysicalSize::new(1600, 900));
+
+        let mut initial_ctrl = UiController::new(DaemonClient::new(default_daemon_transport(
+            socket_path.clone(),
+        )));
+        initial_ctrl.refresh_all()?;
+        sync_window(&ui, &initial_ctrl);
+
+        let ctrl = Rc::new(RefCell::new(initial_ctrl));
+        bind_callbacks(&ui, &ctrl);
+
+        Ok(Self {
+            ui,
+            ctrl,
+            agent_notifications,
+            daemon,
+            socket_path,
+            _dir: dir,
+        })
+    }
+
+    fn find_by_id(&self, id: &str) -> Result<ElementHandle> {
+        ElementHandle::find_by_element_id(&self.ui, id)
+            .next()
+            .with_context(|| format!("Slint element not found by id: {id}"))
+    }
+
+    fn click_element(&self, elem: &ElementHandle) -> Result<()> {
+        let pos = elem.absolute_position();
+        let size = elem.size();
+        ensure!(
+            size.width > 0.0 && size.height > 0.0,
+            "cannot click zero-sized Slint element id={:?} type={:?}",
+            elem.id(),
+            elem.type_name()
+        );
+        let center = LogicalPosition::new(pos.x + size.width / 2.0, pos.y + size.height / 2.0);
+        self.ui
+            .window()
+            .dispatch_event(WindowEvent::PointerMoved { position: center });
+        self.ui
+            .window()
+            .dispatch_event(WindowEvent::PointerPressed {
+                position: center,
+                button: PointerEventButton::Left,
+            });
+        self.ui
+            .window()
+            .dispatch_event(WindowEvent::PointerReleased {
+                position: center,
+                button: PointerEventButton::Left,
+            });
+        Ok(())
+    }
+
+    fn click_id(&self, id: &str) -> Result<()> {
+        let elem = self.find_by_id(id)?;
+        self.click_element(&elem)
+    }
+
+    fn click_subtitle_block(&self, label_contains: &str) -> Result<()> {
+        let needle = label_contains.to_owned();
+        let elem = self
+            .ui
+            .root_element()
+            .query_descendants()
+            .match_predicate(move |e| {
+                e.accessible_label()
+                    .is_some_and(|label| label.contains(&needle))
+            })
+            .find_first()
+            .with_context(|| format!("subtitle strip label not found: {label_contains}"))?;
+        self.click_element(&elem)
+    }
+
+    fn type_text(&self, text: &str) {
+        for ch in text.chars() {
+            let s = SharedString::from(ch.to_string());
+            self.ui
+                .window()
+                .dispatch_event(WindowEvent::KeyPressed { text: s.clone() });
+            self.ui
+                .window()
+                .dispatch_event(WindowEvent::KeyReleased { text: s });
+        }
+    }
+
+    fn call_mcp_json(&self, tool: &str, arguments: Value) -> Result<Value> {
+        let resp = call_rpc(
+            &self.socket_path,
+            "mcp.tools.call",
+            json!({ "name": tool, "arguments": arguments }),
+        )?;
+        ensure!(
+            resp.error.is_none(),
+            "RPC error for {tool}: {:?}",
+            resp.error
+        );
+        let result = resp.result.context("missing RPC result")?;
+        ensure!(
+            !result["isError"].as_bool().unwrap_or(false),
+            "tool {tool} returned error: {result}"
+        );
+        let text = result["content"]
+            .as_array()
+            .context("missing content array")?
+            .iter()
+            .rev()
+            .find(|b| b["type"] == "text")
+            .and_then(|b| b["text"].as_str())
+            .context("missing text block in tool output")?;
+        Ok(serde_json::from_str(text)?)
+    }
+}
+
+fn generate_solid_video(path: &Path, duration_secs: u32, width: u32, height: u32) -> Result<()> {
+    let filter = format!("color=0x102050:size={width}x{height}:rate=30:duration={duration_secs}");
+    let status = Command::new(ffmpeg_on_path()?)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            &filter,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(path)
+        .stdin(Stdio::null())
+        .status()?;
+    ensure!(status.success(), "ffmpeg failed to synthesize solid video");
+    Ok(())
+}
+
+fn write_stereo_wav(path: &Path, duration_secs: u32, sample_at: impl Fn(f64) -> i16) -> Result<()> {
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: 48_000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::create(path, spec)?;
+    for frame in 0..(duration_secs * 48_000) {
+        let t = f64::from(frame) / 48_000.0;
+        let sample = sample_at(t);
+        writer.write_sample(sample)?;
+        writer.write_sample(sample)?;
+    }
+    writer.finalize()?;
+    Ok(())
+}
+
 fn run_case(steps: &[&Step], case: &Case<'_>, placeholder: &Regex) -> Result<()> {
     ensure!(
         steps.iter().any(|step| step.ty == StepType::Then),
@@ -558,6 +772,9 @@ fn run_case(steps: &[&Step], case: &Case<'_>, placeholder: &Regex) -> Result<()>
     let mut session: Option<EditingSession> = None;
     let mut _temp_dir: Option<TempDir> = None;
     let mut daemon: Option<LoadedDaemonSession> = None;
+    let mut ui_harness: Option<UiBddHarness> = None;
+    let mut ui_instruction: Option<String> = None;
+    let mut expected_onset_us: Option<i64> = None;
     let mut proposal_id: Option<ProposalId> = None;
     let mut evidence_id: Option<String> = None;
     let mut last_error: Option<ProposalError> = None;
@@ -1922,6 +2139,928 @@ fn run_case(steps: &[&Step], case: &Case<'_>, placeholder: &Regex) -> Result<()>
                     probed.width > 0 && probed.height > 0 && probed.duration_us > 0,
                     "invalid exported MP4: {probed:?}"
                 );
+            }
+            "字幕と対応する話者音声トラックを持つプロジェクトがあり、字幕「ここ絶対避けられないやつだ！」の開始時刻が発話立ち上がりより早い" =>
+            {
+                let dir = tempfile::tempdir()?;
+                let video_path = dir.path().join("boss_fight.mp4");
+                generate_solid_video(&video_path, 5, 640, 360)?;
+                let wav_path = dir.path().join("voice_a.wav");
+                write_stereo_wav(&wav_path, 5, |t| {
+                    if (1.5..3.5).contains(&t) {
+                        let wave = (2.0 * std::f64::consts::PI * 220.0 * t).sin() * 0.65
+                            + (2.0 * std::f64::consts::PI * 520.0 * t).sin() * 0.35;
+                        (wave * 22_000.0).clamp(-32_767.0, 32_767.0).round() as i16
+                    } else {
+                        0
+                    }
+                })?;
+                let mut project = Project::new(
+                    video_path,
+                    vec![Track {
+                        path: wav_path,
+                        name: "track_voice_a".into(),
+                        offset_us: 0,
+                        gain: 1.0,
+                    }],
+                )?;
+                project.captions.push(Caption {
+                    id: SUBTITLE_ID.into(),
+                    start_us: 1_200_000,
+                    end_us: 3_500_000,
+                    speaker: "話者A".into(),
+                    text: "ここ絶対避けられないやつだ！".into(),
+                });
+                let project_path = dir.path().join("subtitle_annotation.json");
+                project.save(&project_path)?;
+
+                let harness = UiBddHarness::open(dir, &project_path, "sub_ann_bdd", true)?;
+                // Seek to 1.35s where sub_104 is active on the committed preview frame.
+                {
+                    let mut ctrl = harness.ctrl.borrow_mut();
+                    ctrl.seek_to(1_350_000)?;
+                    sync_window(&harness.ui, &ctrl);
+                }
+                ensure!(
+                    harness.ui.get_active_subtitle_id() == SUBTITLE_ID,
+                    "expected active subtitle {SUBTITLE_ID} at 1.35s"
+                );
+                ui_harness = Some(harness);
+            }
+            "制作者がチェック用 UI のプレビュー上で対象の字幕をクリックして選択する" =>
+            {
+                let h = ui_harness.as_ref().context("UI harness not initialized")?;
+                h.click_id("CheckWindow::preview-subtitle-touch")?;
+                ensure!(
+                    h.ui.get_error_banner().is_empty(),
+                    "unexpected UI error banner: {}",
+                    h.ui.get_error_banner()
+                );
+                ensure!(h.ui.get_has_selection(), "expected selection after click");
+                ensure!(
+                    h.ui.get_active_caption_selected(),
+                    "expected preview subtitle to be marked selected"
+                );
+                ensure!(
+                    h.ui.get_right_tab() == 1,
+                    "selecting subtitle must switch right panel to Annotations tab"
+                );
+            }
+            "字幕の現在設定値と発話立ち上がりの観測値が注釈へ自動で添付される" =>
+            {
+                let h = ui_harness.as_ref().context("UI harness not initialized")?;
+                let lines: Vec<String> =
+                    h.ui.get_attached_context_lines()
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect();
+                let joined = lines.join("\n");
+                ensure!(
+                    joined.contains(SUBTITLE_ID)
+                        && joined.contains("ここ絶対避けられないやつだ！")
+                        && joined.contains("1.20s"),
+                    "attached context lines missing current subtitle settings: {joined}"
+                );
+                ensure!(
+                    joined.contains("発話立ち上がり"),
+                    "attached context lines missing speech onset observation: {joined}"
+                );
+                let ctrl = h.ctrl.borrow();
+                match ctrl.state().annotation_context.as_ref() {
+                    Some(AttachedContextView::Subtitle(sub)) => {
+                        ensure!(sub.subtitle_id == SUBTITLE_ID, "wrong selected subtitle");
+                        let delta = sub
+                            .onset_delta_us
+                            .context("expected measured onset_delta_us")?;
+                        ensure!(
+                            delta < -100_000,
+                            "expected negative onset delta (subtitle early), got {delta}"
+                        );
+                    }
+                    other => bail!("expected Subtitle attached context, got {other:?}"),
+                }
+            }
+            "制作者が「開始が早い」と注釈を登録し、外部 AI エージェントへ修正を依頼する" =>
+            {
+                let h = ui_harness.as_mut().context("UI harness not initialized")?;
+                h.click_id("CheckWindow::annotation-comment-input")?;
+                h.type_text("開始が早い");
+                ensure!(
+                    h.ui.get_annotation_comment() == "開始が早い",
+                    "annotation TextEdit did not receive keyboard input: {:?}",
+                    h.ui.get_annotation_comment()
+                );
+                h.click_id("CheckWindow::submit-annotation-btn")?;
+                ensure!(
+                    h.ui.get_error_banner().is_empty(),
+                    "submitting annotation failed: {}",
+                    h.ui.get_error_banner()
+                );
+                ensure!(
+                    h.ui.get_open_annotation_count() == 1,
+                    "expected 1 open annotation in CheckWindow"
+                );
+                ensure!(
+                    h.ui.get_request_context_text().contains("開始が早い")
+                        && h.ui.get_request_context_text().contains(SUBTITLE_ID),
+                    "request context output missing annotation details: {}",
+                    h.ui.get_request_context_text()
+                );
+
+                let stream = h
+                    .agent_notifications
+                    .as_mut()
+                    .context("agent notification stream missing")?;
+                let raw_line = stream
+                    .read_line()?
+                    .context("agent did not receive annotation notification")?;
+                let notif: Value = serde_json::from_str(&raw_line)?;
+                ensure!(
+                    notif["method"] == ANNOTATION_REQUEST_NOTIFICATION_METHOD,
+                    "unexpected notification method: {notif}"
+                );
+                ensure!(
+                    notif["params"]["event_kind"] == EVENT_KIND_ANNOTATION_ADDED
+                        && notif["params"]["comment"] == "開始が早い",
+                    "unexpected notification payload: {notif}"
+                );
+                last_annotation_id = notif["params"]["annotation_id"]
+                    .as_str()
+                    .map(|s| AnnotationId(s.to_owned()));
+            }
+            "外部 AI エージェントが知覚ツールで注釈と発話立ち上がりの観測値を確認し、字幕の開始時刻を補正する編集提案を作成する" =>
+            {
+                let h = ui_harness.as_ref().context("UI harness not initialized")?;
+                let anns = h.call_mcp_json("read_annotations", json!({ "status": "open" }))?;
+                let ann_arr = anns["annotations"]
+                    .as_array()
+                    .context("annotations array missing")?;
+                ensure!(ann_arr.len() == 1, "expected 1 open annotation: {anns}");
+                let ann_id = ann_arr[0]["annotation_id"]
+                    .as_str()
+                    .context("annotation_id missing")?
+                    .to_owned();
+                if let Some(pushed) = &last_annotation_id {
+                    ensure!(pushed.0 == ann_id, "annotation id mismatch");
+                }
+                ensure!(
+                    ann_arr[0]["comment"] == "開始が早い",
+                    "unexpected annotation comment: {anns}"
+                );
+
+                let wave = h.call_mcp_json(
+                    "analyze_waveform_and_speech",
+                    json!({
+                        "target": { "kind": "committed" },
+                        "track_id": "track_voice_a",
+                        "range_us": [0, 5 * SECOND],
+                        "compare_subtitle_ids": [SUBTITLE_ID]
+                    }),
+                )?;
+                let align = wave["subtitle_alignment"]
+                    .as_array()
+                    .context("subtitle_alignment missing")?
+                    .iter()
+                    .find(|a| a["subtitle_id"] == SUBTITLE_ID)
+                    .context("alignment entry for sub_104 missing")?;
+                let onset_us = align["nearest_speech_onset_us"]
+                    .as_i64()
+                    .context("nearest_speech_onset_us missing")?;
+                ensure!(
+                    (onset_us - 1_500_000).abs() <= 100_000,
+                    "expected speech onset near 1.50s, got {onset_us}"
+                );
+                expected_onset_us = Some(onset_us);
+
+                let state = h.call_mcp_json("inspect_project_state", json!({}))?;
+                let digest = state["state_digest"]
+                    .as_str()
+                    .context("state_digest missing")?;
+                let prop = h.call_mcp_json(
+                    "propose_edits",
+                    json!({
+                        "base_revision": 1,
+                        "expected_digests": { "timeline": digest },
+                        "summary": "字幕 sub_104 の開始時刻を発話立ち上がりへ補正",
+                        "rationale": "注釈と発話立ち上がり観測値に基づく補正",
+                        "annotation_ids": [ann_id],
+                        "operations": [
+                            {
+                                "op": "subtitle.update",
+                                "subtitle_id": SUBTITLE_ID,
+                                "start_us": onset_us,
+                                "end_us": 3_500_000
+                            }
+                        ]
+                    }),
+                )?;
+                proposal_id = Some(ProposalId(
+                    prop["proposal_id"]
+                        .as_str()
+                        .context("proposal_id missing")?
+                        .to_owned(),
+                ));
+            }
+            "外部 AI エージェントが確認ツールで提案版を再計測し、発話立ち上がりとのズレが許容範囲内である確認証跡を添えてレビューへ提出する" =>
+            {
+                let h = ui_harness.as_ref().context("UI harness not initialized")?;
+                let pid = proposal_id.as_ref().context("proposal_id missing")?;
+                let onset_us = expected_onset_us.context("expected_onset_us missing")?;
+                let verify = h.call_mcp_json(
+                    "verify_proposal",
+                    json!({
+                        "proposal_id": pid.0,
+                        "checks": [
+                            {
+                                "kind": "speech_onset_alignment",
+                                "track_id": "track_voice_a",
+                                "subtitle_ids": [SUBTITLE_ID],
+                                "max_abs_onset_delta_ms": 100
+                            }
+                        ]
+                    }),
+                )?;
+                ensure!(
+                    verify["overall_status"] == "pass",
+                    "speech_onset_alignment verification failed: {verify}"
+                );
+                let ev_id = verify["evidence_id"]
+                    .as_str()
+                    .context("evidence_id missing")?
+                    .to_owned();
+                let submitted = h.call_mcp_json(
+                    "submit_proposal_for_review",
+                    json!({
+                        "proposal_id": pid.0,
+                        "evidence_id": ev_id,
+                        "review_note": "発話立ち上がりへ字幕開始を補正しました",
+                        "focus_timestamps_us": [onset_us]
+                    }),
+                )?;
+                ensure!(
+                    submitted["status"] == "pending_review",
+                    "expected pending_review: {submitted}"
+                );
+            }
+            "制作者がチェック用 UI のプレビューで変更前後を確認できる" => {
+                let h = ui_harness.as_ref().context("UI harness not initialized")?;
+                h.click_id("CheckWindow::refresh-btn")?;
+                ensure!(
+                    h.ui.get_pending_proposal_count() == 1,
+                    "expected 1 pending proposal after UI refresh"
+                );
+                ensure!(
+                    h.ui.get_selected_proposal_badge() == "PASS",
+                    "expected PASS badge, got {}",
+                    h.ui.get_selected_proposal_badge()
+                );
+                ensure!(
+                    !h.ui.get_showing_proposal(),
+                    "preview must start on committed version"
+                );
+                ensure!(
+                    h.ui.get_active_subtitle_id() == SUBTITLE_ID,
+                    "committed preview at 1.35s must show sub_104"
+                );
+                let before_rgba = h
+                    .ctrl
+                    .borrow()
+                    .state()
+                    .current_frame
+                    .as_ref()
+                    .context("missing committed preview frame")?
+                    .rgba
+                    .clone();
+
+                h.click_id("CheckWindow::compare-toggle-btn")?;
+                ensure!(
+                    h.ui.get_showing_proposal(),
+                    "clicking compare toggle must show proposal preview"
+                );
+                ensure!(
+                    h.ui.get_active_subtitle_id().is_empty(),
+                    "proposal preview at 1.35s should not yet display shifted subtitle"
+                );
+                let after_rgba = h
+                    .ctrl
+                    .borrow()
+                    .state()
+                    .current_frame
+                    .as_ref()
+                    .context("missing proposal preview frame")?
+                    .rgba
+                    .clone();
+                ensure!(
+                    before_rgba != after_rgba,
+                    "committed and proposal libass preview frames at 1.35s must visually differ"
+                );
+            }
+            "制作者がチェック用 UI でその編集提案を承認する" => {
+                let h = ui_harness.as_ref().context("UI harness not initialized")?;
+                h.click_id("CheckWindow::proposals-tab-btn")?;
+                ensure!(
+                    h.ui.get_right_tab() == 0,
+                    "clicking proposals tab must switch right panel to Proposals"
+                );
+                h.click_id("CheckWindow::accept-proposal-btn")?;
+                ensure!(
+                    h.ui.get_error_banner().is_empty(),
+                    "accepting proposal failed: {}",
+                    h.ui.get_error_banner()
+                );
+            }
+            "字幕の開始時刻が新しい編集版として確定し、作業履歴に記録され、注釈が解決済みになる" =>
+            {
+                let h = ui_harness.as_ref().context("UI harness not initialized")?;
+                let onset_us = expected_onset_us.context("expected_onset_us missing")?;
+                ensure!(
+                    h.ui.get_revision_label() == "Rev 2",
+                    "expected CheckWindow Rev 2, got {}",
+                    h.ui.get_revision_label()
+                );
+                ensure!(
+                    h.ui.get_open_annotation_count() == 0,
+                    "expected 0 open annotations after accept"
+                );
+                ensure!(
+                    h.ui.get_pending_proposal_count() == 0,
+                    "expected 0 pending proposals after accept"
+                );
+                let guard = h.daemon.shared_session().lock().expect("daemon lock");
+                ensure!(
+                    guard.session.revision().number == RevisionNumber(2),
+                    "expected daemon revision 2"
+                );
+                ensure!(
+                    guard.session.project().captions[0].start_us == onset_us,
+                    "expected committed caption start_us={onset_us}, got {}",
+                    guard.session.project().captions[0].start_us
+                );
+                ensure!(
+                    guard.session.history().entries().len() == 1,
+                    "expected 1 recorded history entry, got {}",
+                    guard.session.history().entries().len()
+                );
+                ensure!(
+                    guard
+                        .session
+                        .annotations()
+                        .iter()
+                        .all(|a| a.status == AnnotationStatus::Resolved),
+                    "expected all linked annotations to be Resolved"
+                );
+            }
+            "確定済みの編集版に開始時刻 12.50 秒の字幕がある" => {
+                let dir = tempfile::tempdir()?;
+                let video_path = dir.path().join("nudge.mp4");
+                generate_solid_video(&video_path, 15, 320, 180)?;
+                let wav_path = dir.path().join("nudge.wav");
+                write_stereo_wav(&wav_path, 15, |_| 0)?;
+                let mut project = Project::new(
+                    video_path,
+                    vec![Track {
+                        path: wav_path,
+                        name: "track_voice_a".into(),
+                        offset_us: 0,
+                        gain: 1.0,
+                    }],
+                )?;
+                project.captions.push(Caption {
+                    id: SUBTITLE_ID.into(),
+                    start_us: 12_500_000,
+                    end_us: 14_000_000,
+                    speaker: "話者A".into(),
+                    text: "微調整対象の字幕".into(),
+                });
+                let project_path = dir.path().join("nudge.json");
+                project.save(&project_path)?;
+
+                let harness = UiBddHarness::open(dir, &project_path, "nudge_bdd", false)?;
+                ensure!(
+                    harness.ui.get_revision_label() == "Rev 1",
+                    "expected initial Rev 1"
+                );
+                ensure!(
+                    harness.ui.get_fine_adjust_mode() == 0,
+                    "fine-adjust bar must start hidden before subtitle selection"
+                );
+                ui_harness = Some(harness);
+            }
+            step if step.starts_with(
+                "制作者がチェック用 UI でその字幕を選択し、微調整バーで開始時刻を ",
+            ) && step.ends_with(" 秒だけ直接操作する") =>
+            {
+                let h = ui_harness.as_ref().context("UI harness not initialized")?;
+                h.click_subtitle_block("sub_104: 微調整対象の字幕")?;
+                ensure!(
+                    h.ui.get_fine_adjust_mode() == 1,
+                    "selecting subtitle must open subtitle fine-adjust bar"
+                );
+                ensure!(
+                    h.ui.get_fine_subtitle_start_label() == "12.50s",
+                    "expected initial fine-adjust start label 12.50s, got {}",
+                    h.ui.get_fine_subtitle_start_label()
+                );
+                let delta = step
+                    .trim_start_matches(
+                        "制作者がチェック用 UI でその字幕を選択し、微調整バーで開始時刻を ",
+                    )
+                    .trim_end_matches(" 秒だけ直接操作する");
+                match delta {
+                    "+0.10" => h.click_id("CheckWindow::fine-start-plus-010")?,
+                    "-0.10" => h.click_id("CheckWindow::fine-start-minus-010")?,
+                    other => bail!("unsupported fine-adjust delta in scenario: {other}"),
+                }
+                ensure!(
+                    h.ui.get_error_banner().is_empty(),
+                    "fine-adjust click produced error: {}",
+                    h.ui.get_error_banner()
+                );
+            }
+            step if step.starts_with("字幕の開始時刻が ")
+                && step.ends_with(" 秒に更新された新しい編集版が確定する") =>
+            {
+                let h = ui_harness.as_ref().context("UI harness not initialized")?;
+                let expected_str = step
+                    .trim_start_matches("字幕の開始時刻が ")
+                    .trim_end_matches(" 秒に更新された新しい編集版が確定する");
+                let expected_sec: f64 = expected_str
+                    .parse()
+                    .with_context(|| format!("invalid expected seconds: {expected_str}"))?;
+                let expected_us = (expected_sec * SECOND as f64).round() as i64;
+
+                ensure!(
+                    h.ui.get_revision_label() == "Rev 2",
+                    "expected Rev 2 after fine-adjust, got {}",
+                    h.ui.get_revision_label()
+                );
+                ensure!(
+                    h.ui.get_fine_subtitle_start_label() == format!("{expected_str}s"),
+                    "expected fine-adjust label {expected_str}s, got {}",
+                    h.ui.get_fine_subtitle_start_label()
+                );
+                let guard = h.daemon.shared_session().lock().expect("daemon lock");
+                ensure!(
+                    guard.session.revision().number == RevisionNumber(2),
+                    "expected daemon revision 2"
+                );
+                ensure!(
+                    guard.session.project().captions[0].start_us == expected_us,
+                    "expected caption start_us={expected_us}, got {}",
+                    guard.session.project().captions[0].start_us
+                );
+            }
+            "AI の編集提案の承認と同じ編集操作パイプラインで検証され、実行者を人とした変更が作業履歴に記録される" =>
+            {
+                let h = ui_harness.as_ref().context("UI harness not initialized")?;
+                let guard = h.daemon.shared_session().lock().expect("daemon lock");
+                let entries = guard.session.history().entries();
+                ensure!(
+                    entries.len() == 1,
+                    "expected 1 history entry, got {}",
+                    entries.len()
+                );
+                ensure!(
+                    entries[0].revision == 2 && entries[0].actor == ChangeActor::Human,
+                    "expected human history entry at rev 2, got {:?}",
+                    entries[0]
+                );
+                ensure!(
+                    guard.session.history().can_undo(),
+                    "direct edit must record an inverse edit in the shared EditHistory pipeline"
+                );
+            }
+            "指定した場面、二つの見どころ、無言の待機区間、字幕、音声を含む実況プロジェクトがある" =>
+            {
+                let dir = tempfile::tempdir()?;
+                let video_path = dir.path().join("gameplay.mp4");
+                generate_solid_video(&video_path, 6, 640, 360)?;
+                let wav_path = dir.path().join("voice_a.wav");
+                write_stereo_wav(&wav_path, 6, |t| {
+                    if (0.0..2.0).contains(&t) {
+                        ((2.0 * std::f64::consts::PI * 440.0 * t).sin() * 24_000.0).round() as i16
+                    } else if (4.0..6.0).contains(&t) {
+                        ((2.0 * std::f64::consts::PI * 520.0 * t).sin() * 24_000.0).round() as i16
+                    } else {
+                        0
+                    }
+                })?;
+                let mut project = Project::new(
+                    video_path,
+                    vec![Track {
+                        path: wav_path,
+                        name: "track_voice_a".into(),
+                        offset_us: 0,
+                        gain: 1.0,
+                    }],
+                )?;
+                project.captions.push(Caption {
+                    id: "sub_boss".into(),
+                    start_us: 200_000,
+                    end_us: 1_800_000,
+                    speaker: "話者A".into(),
+                    text: "最初のボス戦の感想！見どころ1だ！".into(),
+                });
+                project.captions.push(Caption {
+                    id: "sub_h2".into(),
+                    start_us: 4_200_000,
+                    end_us: 5_800_000,
+                    speaker: "話者A".into(),
+                    text: "二つ目の見どころ！".into(),
+                });
+                let project_path = dir.path().join("gameplay.json");
+                project.save(&project_path)?;
+                let harness = UiBddHarness::open(dir, &project_path, "agent_edit_bdd", false)?;
+                ui_harness = Some(harness);
+            }
+            "対応する文字起こし結果と観測値が知覚ツールから参照できる" =>
+            {
+                let h = ui_harness.as_ref().context("UI harness not initialized")?;
+                let tr = h.call_mcp_json("read_transcription", json!({}))?;
+                let utterances = tr["utterances"]
+                    .as_array()
+                    .context("utterances missing from read_transcription")?;
+                ensure!(
+                    utterances.len() == 2,
+                    "expected 2 transcription utterances, got {tr}"
+                );
+                let wave = h.call_mcp_json(
+                    "analyze_waveform_and_speech",
+                    json!({
+                        "target": { "kind": "committed" },
+                        "track_id": "track_voice_a",
+                        "range_us": [0, 6 * SECOND]
+                    }),
+                )?;
+                ensure!(
+                    !wave["bins"].as_array().unwrap_or(&Vec::new()).is_empty(),
+                    "expected waveform bins"
+                );
+                let silences = wave["silence_segments"]
+                    .as_array()
+                    .context("silence_segments missing")?;
+                ensure!(
+                    silences.iter().any(|s| {
+                        let start = s["start_us"].as_i64().unwrap_or(0);
+                        let end = s["end_us"].as_i64().unwrap_or(0);
+                        start <= 2_500_000 && end >= 3_500_000
+                    }),
+                    "expected silent waiting span covering 2s..4s, got {silences:?}"
+                );
+            }
+            step if step.starts_with("制作者が外部 AI エージェントへ「")
+                && step.ends_with("」と依頼する") =>
+            {
+                let instruction = step
+                    .trim_start_matches("制作者が外部 AI エージェントへ「")
+                    .trim_end_matches("」と依頼する");
+                ui_instruction = Some(instruction.to_owned());
+            }
+            "外部 AI エージェントが知覚ツールで現在状態を確認し、編集提案を作成して確認ツールで再計測する" =>
+            {
+                let h = ui_harness.as_ref().context("UI harness not initialized")?;
+                let instruction = ui_instruction
+                    .as_deref()
+                    .context("agent instruction not recorded")?;
+                let state = h.call_mcp_json("inspect_project_state", json!({}))?;
+                let digest = state["state_digest"]
+                    .as_str()
+                    .context("state_digest missing")?
+                    .to_owned();
+
+                let (summary, operations, verify_range) = match instruction {
+                    "最初のボス戦の感想を切り出して" => {
+                        let tr =
+                            h.call_mcp_json("read_transcription", json!({ "query": "ボス戦" }))?;
+                        let utts = tr["utterances"].as_array().context("utterances missing")?;
+                        ensure!(utts.len() == 1, "expected 1 boss utterance: {tr}");
+                        let start = (utts[0]["source_start_us"].as_i64().unwrap() - 200_000).max(0);
+                        let end =
+                            (utts[0]["source_end_us"].as_i64().unwrap() + 200_000).min(6 * SECOND);
+                        (
+                            "最初のボス戦の感想を切り出し",
+                            json!([
+                                {
+                                    "op": "clip.set_range",
+                                    "source_start_us": start,
+                                    "source_end_us": end
+                                }
+                            ]),
+                            [0, end - start],
+                        )
+                    }
+                    "二つの見どころをまとめて" => {
+                        let tr =
+                            h.call_mcp_json("read_transcription", json!({ "query": "見どころ" }))?;
+                        let utts = tr["utterances"].as_array().context("utterances missing")?;
+                        ensure!(utts.len() == 2, "expected 2 highlight utterances: {tr}");
+                        (
+                            "二つの見どころを連結",
+                            json!([
+                                {
+                                    "op": "clip.add",
+                                    "clip_id": "clip_h1",
+                                    "source_start_us": 0,
+                                    "source_end_us": 2 * SECOND,
+                                    "timeline_start_us": 0
+                                },
+                                {
+                                    "op": "clip.add",
+                                    "clip_id": "clip_h2",
+                                    "source_start_us": 4 * SECOND,
+                                    "source_end_us": 6 * SECOND,
+                                    "timeline_start_us": 2 * SECOND
+                                }
+                            ]),
+                            [0, 4 * SECOND],
+                        )
+                    }
+                    "無言の待ち時間を詰めて字幕付きの投稿用動画にして" => {
+                        let wave = h.call_mcp_json(
+                            "analyze_waveform_and_speech",
+                            json!({
+                                "target": { "kind": "committed" },
+                                "track_id": "track_voice_a",
+                                "range_us": [0, 6 * SECOND]
+                            }),
+                        )?;
+                        let wait = wave["silence_segments"]
+                            .as_array()
+                            .context("silence_segments missing")?
+                            .iter()
+                            .find(|s| {
+                                s["end_us"].as_i64().unwrap_or(0)
+                                    - s["start_us"].as_i64().unwrap_or(0)
+                                    >= SECOND
+                            })
+                            .context("expected >=1s silent waiting span")?;
+                        let wait_start = wait["start_us"].as_i64().unwrap();
+                        let wait_end = wait["end_us"].as_i64().unwrap();
+                        ensure!(
+                            (wait_start - 2 * SECOND).abs() <= 200_000
+                                && (wait_end - 4 * SECOND).abs() <= 200_000,
+                            "unexpected silence bounds: {wait}"
+                        );
+                        (
+                            "無言の待機区間をリップル削除",
+                            json!([
+                                {
+                                    "op": "clip.add",
+                                    "clip_id": "clip_h1",
+                                    "source_start_us": 0,
+                                    "source_end_us": 2 * SECOND,
+                                    "timeline_start_us": 0
+                                },
+                                {
+                                    "op": "clip.add",
+                                    "clip_id": "clip_wait",
+                                    "source_start_us": 2 * SECOND,
+                                    "source_end_us": 4 * SECOND,
+                                    "timeline_start_us": 2 * SECOND
+                                },
+                                {
+                                    "op": "clip.add",
+                                    "clip_id": "clip_h2",
+                                    "source_start_us": 4 * SECOND,
+                                    "source_end_us": 6 * SECOND,
+                                    "timeline_start_us": 4 * SECOND
+                                },
+                                {
+                                    "op": "clip.delete",
+                                    "clip_id": "clip_wait",
+                                    "ripple": true
+                                }
+                            ]),
+                            [0, 4 * SECOND],
+                        )
+                    }
+                    "この動画を縦長の9対16にしてテロップを黄色い文字にして" => {
+                        (
+                            "9:16 縦動画キャンバスと黄色字幕スタイル適用",
+                            json!([
+                                {
+                                    "op": "canvas.set_layout",
+                                    "aspect_ratio": "9:16",
+                                    "fit_mode": "cover",
+                                    "crop_x": 0.5,
+                                    "crop_y": 0.5,
+                                    "background_color": [0, 0, 0]
+                                },
+                                {
+                                    "op": "subtitle.set_style",
+                                    "scope": "project",
+                                    "font_size": 52,
+                                    "text_color": [255, 240, 0],
+                                    "outline_color": [0, 0, 0],
+                                    "outline_width": 3
+                                }
+                            ]),
+                            [0, 6 * SECOND],
+                        )
+                    }
+                    other => bail!("unsupported agent instruction example: {other}"),
+                };
+
+                let prop = h.call_mcp_json(
+                    "propose_edits",
+                    json!({
+                        "base_revision": 1,
+                        "expected_digests": { "timeline": digest },
+                        "summary": summary,
+                        "rationale": format!("依頼「{instruction}」に基づく編集提案"),
+                        "operations": operations
+                    }),
+                )?;
+                let pid = prop["proposal_id"]
+                    .as_str()
+                    .context("proposal_id missing")?
+                    .to_owned();
+                let verified = h.call_mcp_json(
+                    "verify_proposal",
+                    json!({
+                        "proposal_id": pid,
+                        "checks": [
+                            { "kind": "subtitle_overlap_and_layout" },
+                            { "kind": "ffmpeg_graph_dryrun", "range_us": verify_range }
+                        ]
+                    }),
+                )?;
+                ensure!(
+                    verified["overall_status"] == "pass",
+                    "verify_proposal failed for {instruction}: {verified}"
+                );
+                let ev_id = verified["evidence_id"]
+                    .as_str()
+                    .context("evidence_id missing")?
+                    .to_owned();
+                let submitted = h.call_mcp_json(
+                    "submit_proposal_for_review",
+                    json!({
+                        "proposal_id": pid,
+                        "evidence_id": ev_id,
+                        "review_note": summary,
+                        "focus_timestamps_us": [500_000]
+                    }),
+                )?;
+                ensure!(
+                    submitted["status"] == "pending_review",
+                    "expected pending_review: {submitted}"
+                );
+                proposal_id = Some(ProposalId(pid));
+            }
+            "制作者がチェック用 UI で確認証跡とプレビューを確認して承認する" =>
+            {
+                let h = ui_harness.as_ref().context("UI harness not initialized")?;
+                h.click_id("CheckWindow::refresh-btn")?;
+                ensure!(
+                    h.ui.get_pending_proposal_count() == 1,
+                    "expected 1 pending proposal in CheckWindow"
+                );
+                ensure!(
+                    h.ui.get_selected_proposal_badge() == "PASS",
+                    "expected PASS badge in CheckWindow, got {}",
+                    h.ui.get_selected_proposal_badge()
+                );
+                ensure!(
+                    h.ui.get_proposal_evidence().row_count() >= 2,
+                    "expected verification evidence rows in CheckWindow"
+                );
+
+                h.click_id("CheckWindow::compare-toggle-btn")?;
+                ensure!(
+                    h.ui.get_showing_proposal(),
+                    "expected CheckWindow preview to show proposal"
+                );
+                ensure!(
+                    h.ctrl.borrow().state().current_frame.is_some(),
+                    "expected rendered proposal preview frame"
+                );
+
+                h.click_id("CheckWindow::accept-proposal-btn")?;
+                ensure!(
+                    h.ui.get_error_banner().is_empty(),
+                    "accepting proposal failed: {}",
+                    h.ui.get_error_banner()
+                );
+                ensure!(
+                    h.ui.get_revision_label() == "Rev 2",
+                    "expected Rev 2 after accept, got {}",
+                    h.ui.get_revision_label()
+                );
+            }
+            step if step.ends_with("が新しい編集版として確定する") => {
+                let h = ui_harness.as_ref().context("UI harness not initialized")?;
+                let outcome = step.trim_end_matches("が新しい編集版として確定する");
+                {
+                    let guard = h.daemon.shared_session().lock().expect("daemon lock");
+                    ensure!(
+                        guard.session.revision().number == RevisionNumber(2),
+                        "expected committed revision 2"
+                    );
+                    let project = guard.session.project();
+                    match outcome {
+                        "指定場面を含む一つのクリップ" => {
+                            ensure!(
+                                project.clip
+                                    == Some(ClipRange {
+                                        source_start_us: 0,
+                                        source_end_us: 2 * SECOND,
+                                    }),
+                                "expected single boss scene clip [0..2s], got clip={:?} video_clips={:?}",
+                                project.clip,
+                                project.video_clips
+                            );
+                            ensure!(
+                                project.video_clips.len() <= 1,
+                                "expected a single clip, got {}",
+                                project.video_clips.len()
+                            );
+                        }
+                        "タイムラインに並んだ二つの見どころクリップ" => {
+                            ensure!(
+                                project.video_clips.len() == 2,
+                                "expected 2 highlight clips, got {}",
+                                project.video_clips.len()
+                            );
+                            ensure!(
+                                project.video_clips[0].timeline_start_us == 0
+                                    && project.video_clips[0].source_start_us == 0
+                                    && project.video_clips[0].source_end_us == 2 * SECOND
+                                    && project.video_clips[1].timeline_start_us == 2 * SECOND
+                                    && project.video_clips[1].source_start_us == 4 * SECOND
+                                    && project.video_clips[1].source_end_us == 6 * SECOND,
+                                "unexpected highlight clip layout: {:?}",
+                                project.video_clips
+                            );
+                        }
+                        "待機区間を除いてつながった場面と発話の字幕" => {
+                            ensure!(
+                                project.video_clips.len() == 2
+                                    && !project.video_clips.iter().any(|c| c.id == "clip_wait"),
+                                "waiting clip should be removed: {:?}",
+                                project.video_clips
+                            );
+                            ensure!(
+                                project.video_clips[1].timeline_start_us == 2 * SECOND,
+                                "second scene should be ripple-shifted to 2.0s: {:?}",
+                                project.video_clips
+                            );
+                            let sub_boss = project
+                                .captions
+                                .iter()
+                                .find(|c| c.id == "sub_boss")
+                                .context("sub_boss missing")?;
+                            let sub_h2 = project
+                                .captions
+                                .iter()
+                                .find(|c| c.id == "sub_h2")
+                                .context("sub_h2 missing")?;
+                            ensure!(
+                                sub_boss.start_us == 200_000 && sub_h2.start_us == 2_200_000,
+                                "expected captions at 0.2s and 2.2s after ripple delete, got {} and {}",
+                                sub_boss.start_us,
+                                sub_h2.start_us
+                            );
+                        }
+                        "9対16の映像キャンバスと黄色い文字の字幕" => {
+                            ensure!(
+                                project.canvas.aspect_ratio == CanvasAspect::Portrait9x16
+                                    && project.canvas.fit_mode == CanvasFitMode::Cover,
+                                "expected 9:16 cover canvas, got {:?}",
+                                project.canvas
+                            );
+                            ensure!(
+                                project.subtitle_style.text_color == [255, 240, 0],
+                                "expected yellow subtitle text color, got {:?}",
+                                project.subtitle_style.text_color
+                            );
+                        }
+                        other => bail!("unsupported expected outcome example: {other}"),
+                    }
+                }
+                if outcome == "9対16の映像キャンバスと黄色い文字の字幕" {
+                    let fetched = h.ctrl.borrow().client().inspect_video_frame(
+                        &TargetSpec::Committed,
+                        500_000,
+                        360,
+                    )?;
+                    let frame = decode_base64_image(&fetched.image_base64)?;
+                    ensure!(
+                        frame.height > frame.width,
+                        "expected portrait 9:16 rendered frame, got {}x{}",
+                        frame.width,
+                        frame.height
+                    );
+                    let yellow_pixels = frame
+                        .rgba
+                        .chunks_exact(4)
+                        .filter(|px| px[0] >= 180 && px[1] >= 160 && px[2] <= 90)
+                        .count();
+                    ensure!(
+                        yellow_pixels >= 20,
+                        "expected burned-in yellow subtitle pixels in committed 9:16 frame, found {yellow_pixels}"
+                    );
+                }
             }
             _ => bail!(
                 "undefined Gherkin step at line {}: {text}",
