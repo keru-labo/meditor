@@ -74,6 +74,5 @@ fn main() -> Result<()> {
     };
 
     let stdin = io::stdin();
-    let stdout = io::stdout();
-    serve_stdio(&config, BufReader::new(stdin.lock()), stdout.lock())
+    serve_stdio(&config, BufReader::new(stdin.lock()), io::stdout())
 }

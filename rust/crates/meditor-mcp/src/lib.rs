@@ -8,9 +8,11 @@
 use anyhow::{Context, Result, bail};
 use meditor_core::proposal::{DataDisclosurePolicy, McpProposalService};
 use meditord::{
+    notifications::{ANNOTATION_REQUEST_NOTIFICATION_METHOD, SUBSCRIBE_ANNOTATION_REQUESTS_RPC},
     rpc::{
         INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, JSONRPC_VERSION, METHOD_NOT_FOUND,
-        PARSE_ERROR, RpcRequest, RpcResponse, call_rpc, ensure_transport_supported,
+        PARSE_ERROR, RpcReader, RpcRequest, RpcResponse, RpcStream, call_rpc,
+        ensure_transport_supported,
     },
     tools::{ToolCallOutput, ToolError},
 };
@@ -20,12 +22,19 @@ use std::{
     io::{BufRead, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
 
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2025-06-18", "2024-11-05"];
+const INITIAL_RECONNECT_BACKOFF: Duration = Duration::from_millis(100);
+const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(5);
+const RECONNECT_POLL_SLICE: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Debug)]
 pub struct BridgeConfig {
@@ -107,19 +116,30 @@ fn resolve_daemon_bin(explicit: Option<&Path>) -> PathBuf {
     PathBuf::from(format!("meditord{}", env::consts::EXE_SUFFIX))
 }
 
-pub fn serve_stdio<R: BufRead, W: Write>(
+pub fn serve_stdio<R: BufRead, W: Write + Send + 'static>(
     config: &BridgeConfig,
     reader: R,
-    mut writer: W,
+    writer: W,
 ) -> Result<()> {
     let mut spawned_child = ensure_daemon_running(config)?;
+    let shared_writer = Arc::new(Mutex::new(writer));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let mut subscriber_thread: Option<thread::JoinHandle<()>> = None;
 
     for line_result in reader.lines() {
         let line = line_result?;
         if line.trim().is_empty() {
             continue;
         }
-        let response = match serde_json::from_str::<RpcRequest>(&line) {
+        let parsed = serde_json::from_str::<RpcRequest>(&line);
+        let is_valid_initialize = matches!(
+            &parsed,
+            Ok(req)
+                if req.id.is_some()
+                    && req.jsonrpc == JSONRPC_VERSION
+                    && req.method == "initialize"
+        );
+        let response = match parsed {
             Ok(req) => handle_mcp_request(config, req),
             Err(err) => Some(RpcResponse::err(
                 Value::Null,
@@ -128,12 +148,42 @@ pub fn serve_stdio<R: BufRead, W: Write>(
                 None,
             )),
         };
+
+        let initial_reader = if is_valid_initialize && subscriber_thread.is_none() {
+            match subscribe_to_daemon(&config.socket_path) {
+                Ok(reader) => Some(reader),
+                Err(err) => {
+                    eprintln!(
+                        "meditor-mcp: 注釈通知の購読開始に失敗しました（再接続を継続します）: {err:#}"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         if let Some(resp) = response {
-            let mut encoded = serde_json::to_string(&resp)?;
-            encoded.push('\n');
-            writer.write_all(encoded.as_bytes())?;
-            writer.flush()?;
+            let encoded = serde_json::to_string(&resp)?;
+            write_json_line(&shared_writer, &stop_flag, &encoded)?;
         }
+
+        if is_valid_initialize && subscriber_thread.is_none() {
+            let socket_path = config.socket_path.clone();
+            let writer_clone = Arc::clone(&shared_writer);
+            let stop_clone = Arc::clone(&stop_flag);
+            subscriber_thread = Some(thread::spawn(move || {
+                run_notification_subscriber(socket_path, initial_reader, writer_clone, stop_clone);
+            }));
+        }
+    }
+
+    {
+        let mut guard = shared_writer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        stop_flag.store(true, Ordering::SeqCst);
+        let _ = guard.flush();
     }
 
     if config.shutdown_daemon_on_exit
@@ -141,8 +191,180 @@ pub fn serve_stdio<R: BufRead, W: Write>(
     {
         let _ = call_rpc(&config.socket_path, "daemon.shutdown", json!({}));
         let _ = child.wait();
+        if let Some(handle) = subscriber_thread.take() {
+            let _ = handle.join();
+        }
     }
     Ok(())
+}
+
+fn write_json_line<W: Write>(
+    shared_writer: &Mutex<W>,
+    stop_flag: &AtomicBool,
+    line: &str,
+) -> Result<bool> {
+    let mut guard = shared_writer
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if stop_flag.load(Ordering::SeqCst) {
+        return Ok(false);
+    }
+    let mut encoded = String::with_capacity(line.len() + 1);
+    encoded.push_str(line);
+    encoded.push('\n');
+    guard.write_all(encoded.as_bytes())?;
+    guard.flush()?;
+    Ok(true)
+}
+
+fn subscribe_to_daemon(socket_path: &Path) -> Result<RpcReader> {
+    let mut stream = RpcStream::connect(socket_path)?;
+    let resp = stream.call(SUBSCRIBE_ANNOTATION_REQUESTS_RPC, json!({}))?;
+    if let Some(err) = resp.error {
+        bail!(
+            "{} failed ({}): {}",
+            SUBSCRIBE_ANNOTATION_REQUESTS_RPC,
+            err.code,
+            err.message
+        );
+    }
+    let subscribed = resp
+        .result
+        .as_ref()
+        .and_then(|res| res.get("subscribed"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !subscribed {
+        bail!(
+            "{} did not acknowledge subscription",
+            SUBSCRIBE_ANNOTATION_REQUESTS_RPC
+        );
+    }
+    let (reader, _writer) = stream.into_split();
+    Ok(reader)
+}
+
+fn run_notification_subscriber<W: Write + Send + 'static>(
+    socket_path: PathBuf,
+    mut initial_reader: Option<RpcReader>,
+    shared_writer: Arc<Mutex<W>>,
+    stop_flag: Arc<AtomicBool>,
+) {
+    let mut backoff = INITIAL_RECONNECT_BACKOFF;
+
+    while !stop_flag.load(Ordering::SeqCst) {
+        let mut reader = match initial_reader.take() {
+            Some(reader) => {
+                backoff = INITIAL_RECONNECT_BACKOFF;
+                reader
+            }
+            None => match subscribe_to_daemon(&socket_path) {
+                Ok(reader) => {
+                    backoff = INITIAL_RECONNECT_BACKOFF;
+                    reader
+                }
+                Err(err) => {
+                    if stop_flag.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    eprintln!(
+                        "meditor-mcp: 注釈通知の再接続に失敗しました（{}ms 後に再試行）: {err:#}",
+                        backoff.as_millis()
+                    );
+                    if !sleep_with_stop(backoff, &stop_flag) {
+                        break;
+                    }
+                    backoff = (backoff * 2).min(MAX_RECONNECT_BACKOFF);
+                    continue;
+                }
+            },
+        };
+
+        loop {
+            match reader.read_line() {
+                Ok(Some(line)) => {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let Some(encoded) = parse_forwardable_notification(&line) else {
+                        continue;
+                    };
+                    match write_json_line(&shared_writer, &stop_flag, &encoded) {
+                        Ok(true) => {}
+                        Ok(false) => return,
+                        Err(err) => {
+                            if !stop_flag.load(Ordering::SeqCst) {
+                                eprintln!(
+                                    "meditor-mcp: stdout への注釈通知転送に失敗しました: {err:#}"
+                                );
+                            }
+                            return;
+                        }
+                    }
+                }
+                Ok(None) => {
+                    if stop_flag.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    eprintln!(
+                        "meditor-mcp: 注釈通知ストリームが切断されました（{}ms 後に再接続）",
+                        backoff.as_millis()
+                    );
+                    break;
+                }
+                Err(err) => {
+                    if stop_flag.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    eprintln!(
+                        "meditor-mcp: 注釈通知ストリームの読込に失敗しました（{}ms 後に再接続）: {err:#}",
+                        backoff.as_millis()
+                    );
+                    break;
+                }
+            }
+        }
+
+        if !sleep_with_stop(backoff, &stop_flag) {
+            break;
+        }
+        backoff = (backoff * 2).min(MAX_RECONNECT_BACKOFF);
+    }
+}
+
+fn sleep_with_stop(duration: Duration, stop_flag: &AtomicBool) -> bool {
+    let deadline = Instant::now() + duration;
+    while Instant::now() < deadline {
+        if stop_flag.load(Ordering::SeqCst) {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        thread::sleep(remaining.min(RECONNECT_POLL_SLICE));
+    }
+    !stop_flag.load(Ordering::SeqCst)
+}
+
+fn parse_forwardable_notification(line: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(line).ok()?;
+    if value.get("jsonrpc").and_then(Value::as_str) != Some(JSONRPC_VERSION) {
+        return None;
+    }
+    if value.get("id").is_some() {
+        return None;
+    }
+    if value.get("method").and_then(Value::as_str) != Some(ANNOTATION_REQUEST_NOTIFICATION_METHOD) {
+        return None;
+    }
+    let params = value.get("params")?;
+    if !params.is_object() {
+        return None;
+    }
+    serde_json::to_string(&json!({
+        "jsonrpc": JSONRPC_VERSION,
+        "method": ANNOTATION_REQUEST_NOTIFICATION_METHOD,
+        "params": params,
+    }))
+    .ok()
 }
 
 fn handle_mcp_request(config: &BridgeConfig, req: RpcRequest) -> Option<RpcResponse> {
@@ -177,6 +399,11 @@ fn handle_mcp_request(config: &BridgeConfig, req: RpcRequest) -> Option<RpcRespo
                     "capabilities": {
                         "tools": {
                             "listChanged": false
+                        },
+                        "experimental": {
+                            "meditor": {
+                                "annotationRequestNotification": ANNOTATION_REQUEST_NOTIFICATION_METHOD
+                            }
                         }
                     },
                     "serverInfo": {
@@ -286,5 +513,49 @@ fn forward_to_daemon(
             format!("meditord との通信に失敗しました: {err:#}"),
             None,
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forwardable_notification_accepts_annotation_request_without_id() {
+        let valid = json!({
+            "jsonrpc": "2.0",
+            "method": ANNOTATION_REQUEST_NOTIFICATION_METHOD,
+            "params": {
+                "event_kind": "annotation_added",
+                "annotation_id": "ann_001"
+            }
+        })
+        .to_string();
+        let forwarded = parse_forwardable_notification(&valid).expect("valid notification");
+        let parsed: Value = serde_json::from_str(&forwarded).unwrap();
+        assert_eq!(parsed["jsonrpc"], "2.0");
+        assert!(parsed.get("id").is_none());
+        assert_eq!(parsed["method"], ANNOTATION_REQUEST_NOTIFICATION_METHOD);
+        assert_eq!(parsed["params"]["annotation_id"], "ann_001");
+    }
+
+    #[test]
+    fn forwardable_notification_rejects_id_and_unknown_methods() {
+        let with_id = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": ANNOTATION_REQUEST_NOTIFICATION_METHOD,
+            "params": {}
+        })
+        .to_string();
+        assert!(parse_forwardable_notification(&with_id).is_none());
+
+        let wrong_method = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/other",
+            "params": {}
+        })
+        .to_string();
+        assert!(parse_forwardable_notification(&wrong_method).is_none());
     }
 }
