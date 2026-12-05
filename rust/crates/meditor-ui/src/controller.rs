@@ -2,6 +2,7 @@
 //! Kept independent of Slint so workflows can be unit-tested headlessly.
 
 use crate::{
+    audio_out::{self, AudioOutput},
     client::{DaemonClient, DaemonTransport, ExportJobDto},
     frame::decode_base64_image,
     model::{
@@ -16,17 +17,28 @@ use anyhow::{Context, Result, bail};
 use meditor_core::{SeekMode, proposal::ProposalStatus};
 
 pub const PREVIEW_FRAME_WIDTH: u32 = 640;
+/// Longest stretch of audio rendered by the daemon in one request while playing.
+const AUDIO_WINDOW_US: i64 = 10_000_000;
 
 pub struct UiController<T: DaemonTransport> {
     client: DaemonClient<T>,
     state: UiState,
+    audio: Box<dyn AudioOutput>,
+    /// End of the audio window now playing; `None` while audio is stopped.
+    audio_window_end_us: Option<i64>,
 }
 
 impl<T: DaemonTransport> UiController<T> {
     pub fn new(client: DaemonClient<T>) -> Self {
+        Self::with_audio_output(client, audio_out::default_output())
+    }
+
+    pub fn with_audio_output(client: DaemonClient<T>, audio: Box<dyn AudioOutput>) -> Self {
         Self {
             client,
             state: UiState::default(),
+            audio,
+            audio_window_end_us: None,
         }
     }
 
@@ -37,7 +49,12 @@ impl<T: DaemonTransport> UiController<T> {
             error_message: Some(reason),
             ..Default::default()
         };
-        Self { client, state }
+        Self {
+            client,
+            state,
+            audio: audio_out::default_output(),
+            audio_window_end_us: None,
+        }
     }
 
     pub fn state(&self) -> &UiState {
@@ -255,13 +272,47 @@ impl<T: DaemonTransport> UiController<T> {
     }
 
     pub fn seek_to(&mut self, timestamp_us: i64) -> Result<()> {
+        self.show_frame_at(timestamp_us)?;
+        if self.state.is_playing {
+            self.start_audio();
+        }
+        Ok(())
+    }
+
+    fn show_frame_at(&mut self, timestamp_us: i64) -> Result<()> {
         self.state.playhead_us = clamp_playhead_us(timestamp_us, self.state.timeline_duration_us);
         self.state.refresh_active_captions();
         self.fetch_current_frame()
     }
 
+    /// Plays the window starting at the playhead. A render or device failure leaves the preview
+    /// running silently and is reported through `error_message`.
+    fn start_audio(&mut self) {
+        let start_us = self.state.playhead_us;
+        let end_us = (start_us + AUDIO_WINDOW_US).min(self.state.timeline_duration_us);
+        self.audio.stop();
+        self.audio_window_end_us = None;
+        if end_us <= start_us {
+            return;
+        }
+        match self
+            .client
+            .render_audio_window(start_us, end_us)
+            .and_then(|chunk| self.audio.play(chunk))
+        {
+            Ok(()) => self.audio_window_end_us = Some(end_us),
+            Err(err) => self.state.error_message = Some(format!("音声を再生できません: {err:#}")),
+        }
+    }
+
+    fn stop_audio(&mut self) {
+        self.audio.stop();
+        self.audio_window_end_us = None;
+    }
+
     pub fn step_frame(&mut self, delta_frames: i64) -> Result<()> {
         self.state.is_playing = false;
+        self.stop_audio();
         let next = step_playhead_us(
             self.state.playhead_us,
             delta_frames,
@@ -279,9 +330,22 @@ impl<T: DaemonTransport> UiController<T> {
             self.state.playhead_us = 0;
         }
         self.state.is_playing = !self.state.is_playing;
+        if self.state.is_playing {
+            self.start_audio();
+        } else {
+            self.stop_audio();
+        }
     }
 
     pub fn tick_playback(&mut self) -> Result<bool> {
+        let ticked = self.advance_playback();
+        if ticked.is_err() {
+            self.stop_audio();
+        }
+        ticked
+    }
+
+    fn advance_playback(&mut self) -> Result<bool> {
         if !self.state.is_playing {
             return Ok(false);
         }
@@ -294,10 +358,14 @@ impl<T: DaemonTransport> UiController<T> {
         if next <= self.state.playhead_us || next >= self.state.timeline_duration_us {
             self.state.playhead_us = self.state.timeline_duration_us;
             self.state.is_playing = false;
+            self.stop_audio();
             self.fetch_current_frame()?;
             return Ok(true);
         }
-        self.seek_to(next)?;
+        self.show_frame_at(next)?;
+        if self.audio_window_end_us.is_some_and(|end| next >= end) {
+            self.start_audio();
+        }
         Ok(true)
     }
 
@@ -488,6 +556,7 @@ impl<T: DaemonTransport> UiController<T> {
 
     pub fn jump_to_change(&mut self, timestamp_us: i64) -> Result<()> {
         self.state.is_playing = false;
+        self.stop_audio();
         self.seek_to(timestamp_us)
     }
 
@@ -975,9 +1044,111 @@ mod tests {
                     json!(1),
                     json!({ "revision": st.revision, "export_jobs": [] }),
                 )),
+                "ui.render_audio_window" => {
+                    let start = params["start_us"].as_i64().unwrap();
+                    let end = params["end_us"].as_i64().unwrap();
+                    let frames = ((end - start) * 48_000 / 1_000_000) as usize;
+                    let pcm: Vec<u8> = (0..frames * 2)
+                        .flat_map(|_| 1_000_i16.to_le_bytes())
+                        .collect();
+                    Ok(RpcResponse::ok(
+                        json!(1),
+                        json!({
+                            "start_us": start,
+                            "end_us": end,
+                            "sample_rate": 48_000,
+                            "channels": 2,
+                            "pcm_s16le_base64": BASE64_STANDARD.encode(pcm),
+                        }),
+                    ))
+                }
                 other => anyhow::bail!("unexpected rpc: {other}"),
             }
         }
+    }
+
+    #[derive(Default)]
+    struct AudioLog {
+        played: Vec<(usize, u32, u16)>,
+        stops: usize,
+    }
+
+    struct RecordingAudio(std::rc::Rc<RefCell<AudioLog>>);
+
+    impl AudioOutput for RecordingAudio {
+        fn play(&mut self, chunk: crate::audio_out::PcmChunk) -> Result<()> {
+            self.0.borrow_mut().played.push((
+                chunk.samples.len(),
+                chunk.sample_rate,
+                chunk.channels,
+            ));
+            Ok(())
+        }
+
+        fn stop(&mut self) {
+            self.0.borrow_mut().stops += 1;
+        }
+    }
+
+    #[test]
+    fn playback_starts_audio_at_the_playhead_and_stops_it_on_pause_and_step() {
+        let log = std::rc::Rc::new(RefCell::new(AudioLog::default()));
+        let transport = FakeTransport::new(FakeDaemonState::default());
+        let mut ctrl = UiController::with_audio_output(
+            DaemonClient::new(transport),
+            Box::new(RecordingAudio(log.clone())),
+        );
+        ctrl.refresh_all().unwrap();
+        ctrl.seek_to(1_000_000).unwrap();
+        assert!(
+            log.borrow().played.is_empty(),
+            "seeking while paused is silent"
+        );
+
+        ctrl.toggle_playback();
+        // 3 s remain on the 4 s timeline: 3 s of 48 kHz stereo.
+        assert_eq!(log.borrow().played, vec![(3 * 48_000 * 2, 48_000, 2)]);
+
+        ctrl.seek_to(2_000_000).unwrap();
+        assert_eq!(
+            log.borrow().played.len(),
+            2,
+            "a seek while playing restarts audio"
+        );
+        assert_eq!(log.borrow().played[1].0, 2 * 48_000 * 2);
+
+        let stops = log.borrow().stops;
+        ctrl.toggle_playback();
+        assert!(!ctrl.state().is_playing);
+        assert_eq!(log.borrow().stops, stops + 1);
+
+        ctrl.toggle_playback();
+        ctrl.step_frame(1).unwrap();
+        assert!(!ctrl.state().is_playing);
+        assert_eq!(log.borrow().played.len(), 3);
+        assert_eq!(log.borrow().stops, stops + 3);
+    }
+
+    struct BrokenAudio;
+
+    impl AudioOutput for BrokenAudio {
+        fn play(&mut self, _chunk: crate::audio_out::PcmChunk) -> Result<()> {
+            bail!("no output device")
+        }
+
+        fn stop(&mut self) {}
+    }
+
+    #[test]
+    fn audio_device_failure_keeps_the_preview_playing_and_reports_the_error() {
+        let transport = FakeTransport::new(FakeDaemonState::default());
+        let mut ctrl =
+            UiController::with_audio_output(DaemonClient::new(transport), Box::new(BrokenAudio));
+        ctrl.refresh_all().unwrap();
+        ctrl.toggle_playback();
+        assert!(ctrl.state().is_playing);
+        let message = ctrl.state().error_message.as_deref().unwrap();
+        assert!(message.contains("no output device"), "{message}");
     }
 
     #[test]

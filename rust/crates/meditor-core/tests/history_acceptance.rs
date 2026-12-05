@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use meditor_playback::{
+use meditor_core::{
     history::{Edit, EditHistory, EditTarget},
     project::{ClipRange, Project, SECOND},
     subtitle_style::SubtitleStyle,
@@ -560,7 +560,7 @@ fn trace_clip(value: i32) -> Result<Option<ClipRange>> {
 #[test]
 fn replay_quint_edit_history_trace() -> Result<()> {
     replay_history_trace(
-        include_str!("../../verification/quint/traces/edit_history.itf.json"),
+        include_str!("../../../../verification/quint/traces/edit_history.itf.json"),
         None,
     )
 }
@@ -568,7 +568,7 @@ fn replay_quint_edit_history_trace() -> Result<()> {
 #[test]
 fn replay_quint_full_edit_history_trace() -> Result<()> {
     replay_history_trace(
-        include_str!("../../verification/quint/traces/edit_history_full.itf.json"),
+        include_str!("../../../../verification/quint/traces/edit_history_full.itf.json"),
         None,
     )
 }
@@ -576,7 +576,7 @@ fn replay_quint_full_edit_history_trace() -> Result<()> {
 #[test]
 fn replay_quint_reopened_edit_history_trace() -> Result<()> {
     replay_history_trace(
-        include_str!("../../verification/quint/traces/edit_history_reopen.itf.json"),
+        include_str!("../../../../verification/quint/traces/edit_history_reopen.itf.json"),
         Some(&[
             "init", "caption", "clip", "undo", "save", "caption", "reopen", "redo", "undo", "undo",
         ]),

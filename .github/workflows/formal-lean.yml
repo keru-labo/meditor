@@ -6,16 +6,14 @@ on:
       - '.github/workflows/formal-lean.yml'
       - 'verification/lean/**'
       - 'rust/crates/meditor-core/src/lib.rs'
-      - 'rust/src/lib.rs'
-      - 'rust/tests/seek_acceptance.rs'
+      - 'rust/crates/meditor-core/tests/seek_acceptance.rs'
   push:
     branches: [main]
     paths:
       - '.github/workflows/formal-lean.yml'
       - 'verification/lean/**'
       - 'rust/crates/meditor-core/src/lib.rs'
-      - 'rust/src/lib.rs'
-      - 'rust/tests/seek_acceptance.rs'
+      - 'rust/crates/meditor-core/tests/seek_acceptance.rs'
   workflow_dispatch:
 
 permissions:

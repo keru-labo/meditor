@@ -1,4 +1,4 @@
-use meditor_playback::project::{
+use meditor_core::project::{
     Caption, ClipRange, MAX_DURATION, Project, Track, import_srt, parse_seconds,
 };
 use std::{fs, path::PathBuf};

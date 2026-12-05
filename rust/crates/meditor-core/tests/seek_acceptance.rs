@@ -1,4 +1,4 @@
-use meditor_playback::{SeekController, SeekMode, VideoSource};
+use meditor_core::{SeekController, SeekMode, VideoSource};
 
 #[test]
 fn only_the_latest_scrub_frame_is_accepted_even_at_the_same_position() {

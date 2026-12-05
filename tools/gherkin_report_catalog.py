@@ -9,21 +9,6 @@ import stat
 from pathlib import Path
 
 FEATURE_ROOT = Path(__file__).resolve().parent.parent / "docs/features"
-CLIP_FEATURE = "docs/features/ai-clip-editing.feature"
-INVALID_CLIP_EXAMPLES = {
-    ("開始", "-1"): "ui-clip-invalid-start-negative",
-    ("終了", "91"): "ui-clip-invalid-end-outside",
-    ("開始", "40"): "ui-clip-invalid-start-equal",
-    ("終了", "31"): "ui-clip-invalid-end-before",
-}
-EVIDENCE_FEATURES = {
-    "ui-redo-after-edit": "docs/features/edit-history.feature",
-    "ui-reopen-history": "docs/features/edit-history.feature",
-    "ui-clip-trim-start": CLIP_FEATURE,
-    "ui-clip-trim-end": CLIP_FEATURE,
-    "ui-subtitle-style": "docs/features/subtitle-editing.feature",
-    **dict.fromkeys(INVALID_CLIP_EXAMPLES.values(), CLIP_FEATURE),
-}
 MAX_FILES = 64
 MAX_ARCHIVE_ENTRIES = 160
 MAX_FILE_BYTES = 64 * 1024
@@ -153,22 +138,6 @@ def index_feature(feature, outlines, uri):
     return scenarios, steps, examples, case_count, step_count, tag_count
 
 
-def capture_id(tags, evidence_ids, uri, example):
-    bindings = {tag[1:] for tag in tags if tag[1:] in EVIDENCE_FEATURES and tag[1:] not in INVALID_CLIP_EXAMPLES.values()}
-    if "@ui-clip-invalid" in tags:
-        values = dict(example["values"]) if example else {}
-        invalid_clip_id = INVALID_CLIP_EXAMPLES.get((values.get("境界"), values.get("秒")))
-        require(invalid_clip_id is not None, f"{uri}: unexpected invalid clip example")
-        bindings.add(invalid_clip_id)
-    require(len(bindings) <= 1, f"{uri}: Gherkin case has conflicting UI evidence tags")
-    binding = next(iter(bindings), None)
-    if binding is not None:
-        require(uri == EVIDENCE_FEATURES[binding] and "@planned" not in tags, f"{uri}: invalid UI evidence tag @{binding}")
-        require(binding not in evidence_ids, f"{uri}: duplicate UI evidence tag @{binding}")
-        evidence_ids.add(binding)
-    return binding
-
-
 def step_argument(argument):
     if "dataTable" in argument:
         return dict(kind="table", rows=[
@@ -239,7 +208,6 @@ def read_catalog(archive):
             return name
 
     catalog = []
-    evidence_ids = set()
     total_cases = total_steps = total_tags = 0
     for entry in feature_members(archive):
         uri = entry.filename
@@ -280,7 +248,7 @@ def read_catalog(archive):
             example = examples.get(case["astNodeIds"][-1])
             rendered = dict(
                 id=case_id, name=bounded(case["name"]), rule=bounded(rule) if rule else None,
-                line=line, tags=tags, planned="@planned" in tags, evidence_id=capture_id(tags, evidence_ids, uri, example),
+                line=line, tags=tags, planned="@planned" in tags,
                 steps=rendered_steps, example=example,
                 description=bounded(scenario["description"].strip()),
             )

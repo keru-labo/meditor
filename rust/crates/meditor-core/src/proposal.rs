@@ -195,9 +195,22 @@ pub struct ExpectedDigests {
 impl ExpectedDigests {
     pub fn capture(project: &Project, subtitle_ids: &[&str], track_names: &[&str]) -> Self {
         let mut subtitles = BTreeMap::new();
-        for &id in subtitle_ids {
-            if let Some(caption) = project.captions.iter().find(|caption| caption.id == id) {
-                subtitles.insert(id.to_owned(), compute_caption_digest(caption));
+        if subtitle_ids.len() > 4 {
+            let by_id: std::collections::HashMap<&str, &Caption> = project
+                .captions
+                .iter()
+                .map(|caption| (caption.id.as_str(), caption))
+                .collect();
+            for &id in subtitle_ids {
+                if let Some(caption) = by_id.get(id) {
+                    subtitles.insert(id.to_owned(), compute_caption_digest(caption));
+                }
+            }
+        } else {
+            for &id in subtitle_ids {
+                if let Some(caption) = project.captions.iter().find(|caption| caption.id == id) {
+                    subtitles.insert(id.to_owned(), compute_caption_digest(caption));
+                }
             }
         }
         let mut tracks = BTreeMap::new();
@@ -214,20 +227,55 @@ impl ExpectedDigests {
     }
 
     pub fn mismatched_targets(&self, project: &Project) -> Vec<String> {
+        let computed;
+        let current_digest = if self.timeline.is_some() {
+            computed = compute_state_digest(project);
+            Some(&computed)
+        } else {
+            None
+        };
+        self.mismatched_targets_with_digest(project, current_digest)
+    }
+
+    pub fn mismatched_targets_with_digest(
+        &self,
+        project: &Project,
+        current_state_digest: Option<&StateDigest>,
+    ) -> Vec<String> {
         let mut changed = Vec::new();
-        if let Some(expected) = &self.timeline
-            && *expected != compute_state_digest(project)
-        {
-            changed.push("timeline".to_owned());
+        if let Some(expected) = &self.timeline {
+            let matches = match current_state_digest {
+                Some(current) => *expected == *current,
+                None => *expected == compute_state_digest(project),
+            };
+            if !matches {
+                changed.push("timeline".to_owned());
+            }
         }
-        for (id, expected) in &self.subtitles {
-            let matches = project
+        if self.subtitles.len() > 4 {
+            let by_id: std::collections::HashMap<&str, &Caption> = project
                 .captions
                 .iter()
-                .find(|caption| caption.id == *id)
-                .is_some_and(|caption| compute_caption_digest(caption) == *expected);
-            if !matches {
-                changed.push(format!("subtitle:{id}"));
+                .map(|caption| (caption.id.as_str(), caption))
+                .collect();
+            for (id, expected) in &self.subtitles {
+                let matches = by_id
+                    .get(id.as_str())
+                    .is_some_and(|caption| compute_caption_digest(caption) == *expected);
+                if !matches {
+                    changed.push(format!("subtitle:{id}"));
+                }
+            }
+        } else {
+            for (id, expected) in &self.subtitles {
+                let matches = project
+                    .captions
+                    .iter()
+                    .find(|caption| caption.id == *id)
+                    .is_some_and(|caption| compute_caption_digest(caption) == *expected);
+                if !matches {
+                    changed.push(format!("subtitle:{id}"));
+                }
             }
         }
         for (name, expected) in &self.tracks {
@@ -658,7 +706,8 @@ impl EditingSession {
         base_revision: RevisionNumber,
         expected_digests: &ExpectedDigests,
     ) -> Result<(), ProposalError> {
-        let mut changed_targets = expected_digests.mismatched_targets(&self.project);
+        let mut changed_targets = expected_digests
+            .mismatched_targets_with_digest(&self.project, Some(&self.revision.state_digest));
         if base_revision != self.revision.number || !changed_targets.is_empty() {
             if changed_targets.is_empty() {
                 changed_targets.push("revision".to_owned());

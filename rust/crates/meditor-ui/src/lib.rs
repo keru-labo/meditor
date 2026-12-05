@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod audio_out;
 pub mod client;
 pub mod controller;
 pub mod frame;

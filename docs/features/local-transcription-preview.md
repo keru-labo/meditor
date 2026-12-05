@@ -10,20 +10,17 @@
 
 文字起こし中も編集できる。**文字起こしを中止**を押すと処理を終了し、途中の SRT を破棄する。処理の完了または中止後にエディターを閉じられる。SRT を生成した時点ではプロジェクトは変更されないため、取り込む前に対象プロジェクトと時刻の対応を確認できる。
 
-## CLI で試す
+## MCP / コア API での利用
 
-1. [ビルド手順](../../README.md#ビルド)の環境を用意して、試用コマンドをビルドする。
-2. モノラル 16 kHz PCM s16le の WAV を用意する。別形式の音声から変換する場合は、下の FFmpeg コマンドを使える。
-3. `whisper-cli.exe` と多言語モデル、WAV、まだ存在しない出力先を指定する。
-4. エディターで該当するプロジェクトを開き、**SRT 読込**から生成された字幕を読み込む。音声の先頭とタイムラインの先頭が一致するプロジェクトで確認する。字幕を既に編集したプロジェクトでは、読み込み前に現在の編集を保存する。
+旧試用 CLI バイナリ（`meditor-transcribe`）および旧 GUI の文字起こしボタンは Phase 4 で廃止し、同じ `whisper-cli` 実行基盤（`meditor-core::transcription`）を `meditord` の `run_local_media_job`（`job_kind: "transcribe"`）から利用する構成へ統合した。
+
+モノラル 16 kHz PCM s16le の WAV が必要な場合は FFmpeg で変換できる。
 
 ```powershell
-cargo build --manifest-path rust/Cargo.toml --locked --release --bin meditor-transcribe
 ffmpeg -n -i ".\voice.wav" -map 0:a:0 -ac 1 -ar 16000 -c:a pcm_s16le ".\speech.wav"
-.\rust\target\release\meditor-transcribe.exe "C:\Tools\whisper\whisper-cli.exe" "C:\Models\ggml-base.bin" ".\speech.wav" ".\speech.srt"
 ```
 
-既に存在する出力ファイルは上書きしない。実行失敗、SRT の不正な形式、発話が得られなかった場合はエラーを表示する。Windows の v1.8.3 では実行時のコードページで表現できる WAV とモデルのパスを使う。
+既に存在する出力ファイルは上書きしない。実行失敗、SRT の不正な形式、発話が得られなかった場合はエラーを返す。Windows の v1.8.3 では実行時のコードページで表現できる WAV とモデルのパスを使う。
 
 ## 試用範囲
 

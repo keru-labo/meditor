@@ -1,43 +1,14 @@
 [workspace]
-members = [".", "crates/meditor-core", "crates/meditord", "crates/meditor-mcp", "crates/meditor-ui"]
-default-members = [".", "crates/meditor-core", "crates/meditord", "crates/meditor-mcp", "crates/meditor-ui"]
+members = [
+    "crates/meditor-core",
+    "crates/meditord",
+    "crates/meditor-mcp",
+    "crates/meditor-ui",
+]
+default-members = [
+    "crates/meditor-core",
+    "crates/meditord",
+    "crates/meditor-mcp",
+    "crates/meditor-ui",
+]
 resolver = "3"
-
-[package]
-name = "meditor-playback"
-version = "0.1.0"
-edition = "2024"
-publish = false
-default-run = "meditor"
-
-[[bin]]
-name = "meditor"
-path = "src/main.rs"
-
-[dependencies]
-anyhow = "=1.0.105"
-ffmpeg-next = { version = "=9.1.0", default-features = false, features = ["codec", "format", "software-scaling"] }
-gherkin = "=0.16.0"
-hound = "=3.5.1"
-image = { version = "=0.25.10", default-features = false, features = ["png"] }
-meditor-core = { path = "crates/meditor-core" }
-pathdiff = "=0.2.3"
-regex = "=1.13.2"
-rfd = { version = "=0.16.1", default-features = false, features = ["xdg-portal", "async-std", "wayland"] }
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = { version = "=1.0.154", features = ["raw_value"] }
-slint = { version = "=1.15.1", default-features = false, features = ["backend-winit", "renderer-software", "compat-1-2", "accessibility"] }
-tempfile = "=3.27.0"
-
-[build-dependencies]
-slint-build = "=1.15.1"
-
-[target.'cfg(windows)'.dependencies]
-sdl2 = { version = "=0.39.0", features = ["bundled", "static-link"] }
-
-[target.'cfg(not(windows))'.dependencies]
-sdl2 = { version = "=0.39.0", features = ["use-pkgconfig"] }
-
-[dev-dependencies]
-meditord = { path = "crates/meditord" }
-proptest = { version = "=1.12.0", default-features = false, features = ["std"] }

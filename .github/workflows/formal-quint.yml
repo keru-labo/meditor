@@ -1,4 +1,4 @@
-name: Quint chat edit model
+name: Quint specification models
 
 on:
   pull_request:
@@ -7,9 +7,7 @@ on:
       - 'verification/quint/**'
       - 'docs/features/**'
       - 'rust/crates/meditor-core/src/**'
-      - 'rust/src/chat.rs'
-      - 'rust/src/main.rs'
-      - 'rust/tests/history_acceptance.rs'
+      - 'rust/crates/meditor-core/tests/history_acceptance.rs'
   push:
     branches: [main]
     paths:
@@ -17,17 +15,15 @@ on:
       - 'verification/quint/**'
       - 'docs/features/**'
       - 'rust/crates/meditor-core/src/**'
-      - 'rust/src/chat.rs'
-      - 'rust/src/main.rs'
-      - 'rust/tests/history_acceptance.rs'
+      - 'rust/crates/meditor-core/tests/history_acceptance.rs'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  chat-edit:
-    name: Check the chat edit model
+  quint-models:
+    name: Check the Quint models
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:
