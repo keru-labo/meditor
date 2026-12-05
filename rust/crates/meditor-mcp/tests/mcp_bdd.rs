@@ -3053,7 +3053,9 @@ fn run_case(steps: &[&Step], case: &Case<'_>, placeholder: &Regex) -> Result<()>
                     );
                     let yellow_pixels = frame
                         .rgba
-                        .chunks_exact(4)
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
                         .filter(|px| px[0] >= 180 && px[1] >= 160 && px[2] <= 90)
                         .count();
                     ensure!(
