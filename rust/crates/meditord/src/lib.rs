@@ -128,6 +128,8 @@ pub fn derive_project_id(path: &Path) -> String {
 pub struct DaemonHandle {
     pub socket_path: PathBuf,
     #[cfg(any(unix, windows))]
+    shared: Arc<Mutex<LoadedDaemonSession>>,
+    #[cfg(any(unix, windows))]
     shutdown: Arc<AtomicBool>,
     #[cfg(any(unix, windows))]
     hub: Arc<NotificationHub>,
@@ -136,6 +138,11 @@ pub struct DaemonHandle {
 }
 
 impl DaemonHandle {
+    #[cfg(any(unix, windows))]
+    pub fn shared_session(&self) -> &Arc<Mutex<LoadedDaemonSession>> {
+        &self.shared
+    }
+
     pub fn stop(&mut self) {
         #[cfg(any(unix, windows))]
         {
@@ -166,12 +173,20 @@ pub fn spawn_daemon(state: LoadedDaemonSession, socket_path: PathBuf) -> Result<
     let hub_loop = Arc::clone(&hub);
     let socket_cleanup = socket_path.clone();
 
+    let shared_loop = Arc::clone(&shared);
     let join = thread::spawn(move || {
-        serve_listener(listener, shared, hub_loop, shutdown_loop, &socket_cleanup);
+        serve_listener(
+            listener,
+            shared_loop,
+            hub_loop,
+            shutdown_loop,
+            &socket_cleanup,
+        );
     });
 
     Ok(DaemonHandle {
         socket_path,
+        shared,
         shutdown,
         hub,
         join: Some(join),

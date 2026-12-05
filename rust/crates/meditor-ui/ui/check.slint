@@ -197,7 +197,7 @@ export component CheckWindow inherits Window {
                     }
                 }
                 Rectangle { horizontal-stretch: 1; }
-                Button {
+                refresh-btn := Button {
                     text: "再読込";
                     clicked => { root.refresh-clicked(); }
                 }
@@ -260,7 +260,7 @@ export component CheckWindow inherits Window {
                         border-width: root.active-caption-selected ? 2px : 0px;
                         border-color: #60a5fa;
 
-                        TouchArea {
+                        preview-subtitle-touch := TouchArea {
                             mouse-cursor: pointer;
                             clicked => { root.select-subtitle(root.active-subtitle-id); }
                         }
@@ -311,7 +311,7 @@ export component CheckWindow inherits Window {
                         vertical-alignment: center;
                     }
                     Rectangle { horizontal-stretch: 1; }
-                    Button {
+                    compare-toggle-btn := Button {
                         text: root.showing-proposal ? "比較: 提案版 (確定版へ戻す)" : "比較: 確定版 (提案版を見る)";
                         enabled: root.connected && root.has-proposal-to-compare;
                         clicked => { root.toggle-compare(); }
@@ -512,11 +512,11 @@ export component CheckWindow inherits Window {
                         HorizontalLayout {
                             spacing: 4px;
                             Text { text: root.fine-adjust-label + " 開始:"; color: #cbd5e1; font-size: 11px; vertical-alignment: center; }
-                            Button { text: "-0.1s"; clicked => { root.nudge-subtitle-start(-100000); } }
+                            fine-start-minus-010 := Button { text: "-0.1s"; clicked => { root.nudge-subtitle-start(-100000); } }
                             Button { text: "-0.05s"; clicked => { root.nudge-subtitle-start(-50000); } }
                             Text { text: root.fine-subtitle-start-label; color: #93c5fd; font-size: 11px; vertical-alignment: center; }
                             Button { text: "+0.05s"; clicked => { root.nudge-subtitle-start(50000); } }
-                            Button { text: "+0.1s"; clicked => { root.nudge-subtitle-start(100000); } }
+                            fine-start-plus-010 := Button { text: "+0.1s"; clicked => { root.nudge-subtitle-start(100000); } }
                             Text { text: "終了:"; color: #cbd5e1; font-size: 11px; vertical-alignment: center; }
                             Button { text: "-0.1s"; clicked => { root.nudge-subtitle-end(-100000); } }
                             Button { text: "-0.05s"; clicked => { root.nudge-subtitle-end(-50000); } }
@@ -575,13 +575,13 @@ export component CheckWindow inherits Window {
 
                     HorizontalLayout {
                         spacing: 6px;
-                        Button {
+                        proposals-tab-btn := Button {
                             horizontal-stretch: 1;
                             text: "提案レビュー (" + root.pending-proposal-count + ")";
                             primary: root.right-tab == 0;
                             clicked => { root.right-tab = 0; }
                         }
-                        Button {
+                        annotations-tab-btn := Button {
                             horizontal-stretch: 1;
                             text: "注釈 (" + root.open-annotation-count + ")";
                             primary: root.right-tab == 1;
@@ -698,7 +698,7 @@ export component CheckWindow inherits Window {
 
                             HorizontalLayout {
                                 spacing: 6px;
-                                Button {
+                                accept-proposal-btn := Button {
                                     horizontal-stretch: 1;
                                     text: "承認 (Accept)";
                                     primary: true;
@@ -755,14 +755,14 @@ export component CheckWindow inherits Window {
                         }
 
                         Text { text: "依頼コメント:"; color: #94a3b8; font-size: 11px; }
-                        TextEdit {
+                        annotation-comment-input := TextEdit {
                             height: 70px;
                             text <=> root.annotation-comment;
                         }
 
                         HorizontalLayout {
                             spacing: 6px;
-                            Button {
+                            submit-annotation-btn := Button {
                                 horizontal-stretch: 1;
                                 text: "注釈を追加";
                                 primary: true;
