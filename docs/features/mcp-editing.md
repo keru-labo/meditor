@@ -47,6 +47,16 @@ MCP ツールは知覚、操作、確認の 3 群に分ける。AI エージェ�
 - 字幕 10,000 件・複数音声トラックの長尺プロジェクトに向けて、ソート済み区間索引（`CaptionIntervalIndex`）と `<project_dir>/.meditor-session/cache/` の計測キャッシュを導入した。
 - Windows 向けに D3D11VA デコード（ソフトウェアフォールバック付き）と `meditor-ui` の WASAPI 音声出力（`ui.render_audio_window` 内部 RPC 経由）を `cfg(windows)` で実装した。Linux 検証環境では `x86_64-pc-windows-gnu` のコンパイル・clippy 確認のみ実施しており、Windows 実機での実行動作は未検証である。
 
+## ローカル IPC トランスポート（Unix ドメインソケット / Windows Named Pipe）
+
+- エンドポイント解決の優先順位は Unix と Windows で同一とする。`--socket <path>` 引数、環境変数 `MEDITOR_SOCKET`、既定値（Unix は `$XDG_RUNTIME_DIR/meditor.sock` または一時ディレクトリの `meditor.sock`、Windows は一時ディレクトリの `meditor.sock`）の順でパスを解決する。
+- Windows では `meditord::rpc::resolve_pipe_name` が解決済みパス文字列から `\\.\pipe\meditor-<サニタイズ済みファイル語幹>-<SHA-256 先頭 32 桁>` を決定的に導出する。同じ入力パスからは常に同じパイプ名が得られ、異なるパス（大文字小文字のみが異なるパスや長いパスを含む）からは異なるパイプ名が得られ、Windows の 256 文字上限に収まる。
+- `meditord`・`meditor-mcp`・`meditor-ui` は `meditord::rpc` の共通 API（単発呼び出し `call_rpc`、および行単位で読み書きできる常駐接続 `RpcStream`）を使用する。`meditor-ui` は `UnixDaemonTransport` と `WindowsDaemonTransport` をプラットフォーム別の `default_daemon_transport` で選択する。
+- セキュリティの扱いは次のとおりとする。
+  - Unix：ソケットファイルのパーミッションを `0600` に制限し、既存インスタンスが応答する場合は二重起動を拒否する。
+  - Windows：全クレートの `#![forbid(unsafe_code)]` を維持しつつ `interprocess` クレートの安全な API を使用する。`PIPE_REJECT_REMOTE_CLIENTS` によりリモート接続を拒否し、`FILE_FLAG_FIRST_PIPE_INSTANCE` により同一パイプ名での二重起動を原子的に拒否する。さらに SDDL `D:P(A;;GA;;;OW)` を `SecurityDescriptor::deserialize` で適用し、保護 DACL 上でオブジェクト所有者（`OWNER RIGHTS` / `S-1-3-4`）のみに `GENERIC_ALL` を許可する。通常の非昇格ユーザーで起動した場合は作成者ユーザー本人の SID のみが所有者となり、他ユーザーのアクセスを拒否する。なお Windows の仕様上、管理者権限へ昇格したプロセスでは既定所有者が `BUILTIN\Administrators` になるため、昇格済み管理者トークン間ではアクセス可能になりうる。
+- 検証根拠：パイプ名導出の決定性・相異性・長さ上限は `meditord::rpc` の単体テストで検証し、Windows 上での実 `meditord` / `meditor-mcp` 間の Named Pipe 通信（直接 `daemon.ping`、常駐接続、二重起動拒否、`tools/list`、`inspect_project_state`）および ACL 適用は GitHub Actions（`native.yml` の Windows レーン）で `windows_named_pipe.rs` を実行して検証する。
+
 ## ローカルメディアバックエンドのセットアップ（話者識別・音声分離）
 
 `diarize` と `separate_audio` は sherpa-onnx v2.0.3 のオフライン CLI をローカル PC 内で起動する。
