@@ -374,20 +374,30 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "run_local_media_job",
-            "Run local transcription (reusing whisper-cli) or proxy generation on the local machine; reports UNSUPPORTED for separate_audio when no separation backend is available.",
+            "Run local transcription (whisper-cli), speaker diarization (sherpa-onnx), audio source separation (sherpa-onnx spleeter), or proxy generation on the local machine; separate_audio reports UNSUPPORTED when no separation backend is configured.",
             json!({
                 "type": "object",
                 "required": ["job_kind"],
                 "properties": {
                     "project_id": { "type": "string" },
                     "base_revision": { "type": "integer", "minimum": 1 },
-                    "job_kind": { "type": "string", "enum": ["transcribe", "generate_proxy", "separate_audio"] },
+                    "job_kind": { "type": "string", "enum": ["transcribe", "diarize", "generate_proxy", "separate_audio"] },
                     "target_track_id": { "type": "string" },
                     "time_basis": { "type": "string", "enum": ["timeline", "source"], "default": "timeline" },
                     "range_us": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 },
                     "overlap_policy": { "type": "string", "enum": ["ask", "keep_edited_subtitles", "replace_all"], "default": "ask" },
                     "engine_path": { "type": "string" },
                     "model_path": { "type": "string" },
+                    "diarize_engine_path": { "type": "string" },
+                    "segmentation_model_path": { "type": "string" },
+                    "embedding_model_path": { "type": "string" },
+                    "num_speakers": { "type": "integer", "minimum": 1 },
+                    "cluster_threshold": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "speaker_names": { "type": "array", "items": { "type": "string" } },
+                    "separation_engine_path": { "type": "string" },
+                    "vocals_model_path": { "type": "string" },
+                    "accompaniment_model_path": { "type": "string" },
+                    "output_dir": { "type": "string" },
                     "width": { "type": "integer", "minimum": 160, "maximum": 1920, "default": 640 },
                     "crf": { "type": "integer", "minimum": 14, "maximum": 40, "default": 28 },
                     "output_path": { "type": "string" }
@@ -2916,5 +2926,44 @@ mod tests {
             serde_json::from_str(confirmed.content[0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(cv["status"], "draft");
         assert!(cv["proposal_id"].as_str().is_some());
+    }
+
+    #[test]
+    fn run_local_media_job_schema_exposes_diarize_and_its_arguments() {
+        let defs = tool_definitions();
+        let tool = defs
+            .iter()
+            .find(|t| t["name"] == "run_local_media_job")
+            .expect("run_local_media_job tool definition");
+        let props = &tool["inputSchema"]["properties"];
+        let job_kinds: Vec<&str> = props["job_kind"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(
+            job_kinds.contains(&"diarize"),
+            "job_kind enum: {job_kinds:?}"
+        );
+        for required_prop in [
+            "diarize_engine_path",
+            "segmentation_model_path",
+            "embedding_model_path",
+            "num_speakers",
+            "cluster_threshold",
+            "speaker_names",
+            "separation_engine_path",
+            "vocals_model_path",
+            "accompaniment_model_path",
+            "output_dir",
+        ] {
+            assert!(
+                props.get(required_prop).is_some(),
+                "missing schema property {required_prop}"
+            );
+        }
+        let desc = tool["description"].as_str().unwrap();
+        assert!(desc.contains("UNSUPPORTED"), "description: {desc}");
     }
 }

@@ -38,7 +38,7 @@ MCP ツールは知覚、操作、確認の 3 群に分ける。AI エージェ�
 
 - プロジェクト形式を version 3 へ拡張し、複数クリップ・複数トラック・映像キャンバス・処理グラフ（FFmpeg ノードと接続）・継承解決付き字幕スタイル（プロジェクト既定→話者別→字幕個別）を扱う。既存の v1/v2 プロジェクトは読込時に v3 モデルへ自動マイグレーションし、保存時は原子的置換で v3 を書き出す。
 - MCP 公開ツール（`EXPOSED_TOOLS`）は DESIGN §2 の全 17 件（Phase 1 の 14 件に加え `propose_rollback`、`run_local_media_job`、`request_export`）とする。提案承認（`accept`）および書き出し承認（`human.approve_export`）は引き続きチェック用 UI 専用の人間境界に限定し、MCP には公開しない。
-- `run_local_media_job` はローカル PC 内で `transcribe`（編集済み字幕との衝突検出付き）および `generate_proxy`（素材ハッシュ・パラメータ・PTS 原点記録）を実行する。音声分離（`separate_audio`）はローカル分離バックエンドが未実装のため、結果を偽装せず構造化エラー `UNSUPPORTED` を返す。
+- `run_local_media_job` はローカル PC 内で `transcribe`（`whisper-cli`、編集済み字幕との衝突検出付き）、`diarize`（sherpa-onnx 話者識別 CLI、最新の文字起こし結果へ最大重なりで話者割当）、`separate_audio`（sherpa-onnx spleeter による 2 ステム分離と音声トラック登録）、および `generate_proxy`（素材ハッシュ・パラメータ・PTS 原点記録）を実行する。`separate_audio` はバックエンド未設定時に結果を偽装せず構造化エラー `UNSUPPORTED` を返す。
 
 ## Phase 4 旧経路廃止・品質仕上げ
 
@@ -46,3 +46,47 @@ MCP ツールは知覚、操作、確認の 3 群に分ける。AI エージェ�
 - `meditor-ui` プレビューから Slint の独自字幕描画を除去し、プレビュー（JPEG）・知覚（`inspect_video_frame`）・MP4 書き出しの 3 経路すべてを FFmpeg/libass（`caption_script_for_project`）へ統一した。
 - 字幕 10,000 件・複数音声トラックの長尺プロジェクトに向けて、ソート済み区間索引（`CaptionIntervalIndex`）と `<project_dir>/.meditor-session/cache/` の計測キャッシュを導入した。
 - Windows 向けに D3D11VA デコード（ソフトウェアフォールバック付き）と `meditor-ui` の WASAPI 音声出力（`ui.render_audio_window` 内部 RPC 経由）を `cfg(windows)` で実装した。Linux 検証環境では `x86_64-pc-windows-gnu` のコンパイル・clippy 確認のみ実施しており、Windows 実機での実行動作は未検証である。
+
+## ローカルメディアバックエンドのセットアップ（話者識別・音声分離）
+
+`diarize` と `separate_audio` は sherpa-onnx v2.0.3 のオフライン CLI をローカル PC 内で起動する。
+
+### 1. エンジン本体の取得と配置
+
+[sherpa-onnx v2.0.3 リリース](https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.3)から OS に対応するアーカイブを取得して展開する。
+
+- Linux では `sherpa-onnx-v2.0.3-linux-x64-shared-no-tts`（`sherpa-onnx-v2.0.3-linux-x64-shared-no-tts.tar.bz2`）を展開し、`bin/sherpa-onnx-offline-speaker-diarization` と `bin/sherpa-onnx-offline-source-separation` を使う。`lib/` は展開時の構成のまま `bin/` と同じ親ディレクトリ配下に残す（`meditord` は起動時に `../lib` を `LD_LIBRARY_PATH` の先頭へ追加する）。
+- Windows では `sherpa-onnx-v2.0.3-win-x64-shared-MD-Release`（`sherpa-onnx-v2.0.3-win-x64-shared-MD-Release.tar.bz2`）を展開し、`bin/sherpa-onnx-offline-speaker-diarization.exe` と `bin/sherpa-onnx-offline-source-separation.exe` を使う。同居する DLL は同じ `bin/` に残す。
+
+### 2. モデルの取得
+
+モデルは sherpa-onnx の各リリースタグから取得する。
+
+- セグメンテーション（話者識別）には [speaker-segmentation-models タグ](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-segmentation-models)から `sherpa-onnx-pyannote-segmentation-3-0` を取得して展開し、`model.onnx` を指定する。
+- 話者埋め込み（話者識別）には [speaker-recongition-models タグ](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models)（配布元タグの綴りに準拠）から 3D-Speaker ERes2Net の `3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx` を取得する。
+- 音声分離には [source-separation-models タグ](https://github.com/k2-fsa/sherpa-onnx/releases/tag/source-separation-models)から `sherpa-onnx-spleeter-2stems-fp16` を取得して展開し、`vocals.fp16.onnx` と `accompaniment.fp16.onnx` を指定する。
+
+### 3. 引数と環境変数の一覧
+
+`run_local_media_job` は呼び出し引数を優先し、未指定の項目を対応する環境変数から解決する。
+
+| ジョブ種別 | 引数名 | 環境変数 | 指定するファイル |
+| --- | --- | --- | --- |
+| `diarize` | `diarize_engine_path` | `MEDITOR_DIARIZE_CLI` | `sherpa-onnx-offline-speaker-diarization`（Windows は `.exe`） |
+| `diarize` | `segmentation_model_path` | `MEDITOR_DIARIZE_SEGMENTATION_MODEL` | `sherpa-onnx-pyannote-segmentation-3-0/model.onnx` |
+| `diarize` | `embedding_model_path` | `MEDITOR_DIARIZE_EMBEDDING_MODEL` | `3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx` |
+| `separate_audio` | `separation_engine_path` | `MEDITOR_SEPARATION_CLI` | `sherpa-onnx-offline-source-separation`（Windows は `.exe`） |
+| `separate_audio` | `vocals_model_path` | `MEDITOR_SEPARATION_VOCALS_MODEL` | `sherpa-onnx-spleeter-2stems-fp16/vocals.fp16.onnx` |
+| `separate_audio` | `accompaniment_model_path` | `MEDITOR_SEPARATION_ACCOMPANIMENT_MODEL` | `sherpa-onnx-spleeter-2stems-fp16/accompaniment.fp16.onnx` |
+
+- `diarize` は任意で `num_speakers`、`cluster_threshold`（`num_speakers` 未指定時のみ有効）、`speaker_names` を受け取り、直前の `transcribe` 結果の発話へ最大重なりで話者を割り当てる。エンジンまたはモデルが未設定または不在の場合は `MEDIA_UNAVAILABLE`、文字起こし結果が無い場合は `VALIDATION_FAILED` を返す。
+- `separate_audio` は任意で `output_dir`（既定は素材メディアの親ディレクトリ）を受け取り、`<素材名>.vocals.wav` と `<素材名>.accompaniment.wav` を生成して `<対象トラック名>_vocals` と `<対象トラック名>_accompaniment` トラックを冪等に登録する。未設定時は `UNSUPPORTED`、設定済みでファイルが不在の場合は `MEDIA_UNAVAILABLE` を返す。
+
+### 4. ライセンス
+
+| コンポーネント | ライセンス |
+| --- | --- |
+| sherpa-onnx 本体（v2.0.3） | Apache-2.0 |
+| セグメンテーションモデル（`sherpa-onnx-pyannote-segmentation-3-0`） | MIT |
+| 話者埋め込みモデル（3D-Speaker ERes2Net） | Apache-2.0 |
+| 音声分離モデル（`sherpa-onnx-spleeter-2stems-fp16`） | MIT |
