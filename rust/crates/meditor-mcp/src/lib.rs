@@ -5,33 +5,23 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(unix)]
-use anyhow::Context;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use meditor_core::proposal::{DataDisclosurePolicy, McpProposalService};
-#[cfg(not(unix))]
-use meditord::rpc::UNSUPPORTED_TRANSPORT_ERROR;
-#[cfg(unix)]
-use meditord::rpc::call_unix_rpc;
 use meditord::{
     rpc::{
         INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, JSONRPC_VERSION, METHOD_NOT_FOUND,
-        PARSE_ERROR, RpcRequest, RpcResponse,
+        PARSE_ERROR, RpcRequest, RpcResponse, call_rpc, ensure_transport_supported,
     },
     tools::{ToolCallOutput, ToolError},
 };
 use serde_json::{Value, json};
-#[cfg(unix)]
 use std::{
     env,
-    process::{Command, Stdio},
-    thread,
-    time::{Duration, Instant},
-};
-use std::{
     io::{BufRead, Write},
     path::{Path, PathBuf},
-    process::Child,
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
 
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -48,9 +38,9 @@ pub struct BridgeConfig {
 }
 
 /// Returns `Ok(Some(child))` if this call spawned `meditord`, or `Ok(None)` if it was already running.
-#[cfg(unix)]
 pub fn ensure_daemon_running(config: &BridgeConfig) -> Result<Option<Child>> {
-    if call_unix_rpc(&config.socket_path, "daemon.ping", json!({})).is_ok() {
+    ensure_transport_supported()?;
+    if call_rpc(&config.socket_path, "daemon.ping", json!({})).is_ok() {
         return Ok(None);
     }
 
@@ -78,9 +68,9 @@ pub fn ensure_daemon_running(config: &BridgeConfig) -> Result<Option<Child>> {
         .spawn()
         .with_context(|| format!("meditord を自動起動できません ({})", daemon_bin.display()))?;
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
-        if call_unix_rpc(&config.socket_path, "daemon.ping", json!({})).is_ok() {
+        if call_rpc(&config.socket_path, "daemon.ping", json!({})).is_ok() {
             return Ok(Some(child));
         }
         if let Some(status) = child.try_wait()? {
@@ -97,12 +87,6 @@ pub fn ensure_daemon_running(config: &BridgeConfig) -> Result<Option<Child>> {
     )
 }
 
-#[cfg(not(unix))]
-pub fn ensure_daemon_running(_config: &BridgeConfig) -> Result<Option<Child>> {
-    bail!(UNSUPPORTED_TRANSPORT_ERROR)
-}
-
-#[cfg(unix)]
 fn resolve_daemon_bin(explicit: Option<&Path>) -> PathBuf {
     if let Some(path) = explicit {
         return path.to_path_buf();
@@ -128,10 +112,7 @@ pub fn serve_stdio<R: BufRead, W: Write>(
     reader: R,
     mut writer: W,
 ) -> Result<()> {
-    #[cfg(unix)]
     let mut spawned_child = ensure_daemon_running(config)?;
-    #[cfg(not(unix))]
-    let _ = ensure_daemon_running(config)?;
 
     for line_result in reader.lines() {
         let line = line_result?;
@@ -155,11 +136,10 @@ pub fn serve_stdio<R: BufRead, W: Write>(
         }
     }
 
-    #[cfg(unix)]
     if config.shutdown_daemon_on_exit
         && let Some(mut child) = spawned_child.take()
     {
-        let _ = call_unix_rpc(&config.socket_path, "daemon.shutdown", json!({}));
+        let _ = call_rpc(&config.socket_path, "daemon.shutdown", json!({}));
         let _ = child.wait();
     }
     Ok(())
@@ -283,14 +263,13 @@ fn check_local_policy(policy: DataDisclosurePolicy, tool_name: &str) -> Option<T
     None
 }
 
-#[cfg(unix)]
 fn forward_to_daemon(
     id: Value,
     socket_path: &Path,
     method: &str,
     params: Value,
 ) -> Option<RpcResponse> {
-    match call_unix_rpc(socket_path, method, params) {
+    match call_rpc(socket_path, method, params) {
         Ok(resp) => {
             if let Some(err) = resp.error {
                 Some(RpcResponse::err(id, err.code, err.message, err.data))
@@ -308,19 +287,4 @@ fn forward_to_daemon(
             None,
         )),
     }
-}
-
-#[cfg(not(unix))]
-fn forward_to_daemon(
-    id: Value,
-    _socket_path: &Path,
-    _method: &str,
-    _params: Value,
-) -> Option<RpcResponse> {
-    Some(RpcResponse::err(
-        id,
-        INTERNAL_ERROR,
-        UNSUPPORTED_TRANSPORT_ERROR,
-        None,
-    ))
 }
