@@ -8,9 +8,15 @@
 pub mod cache;
 pub(crate) mod jobs;
 pub mod media;
+pub mod notifications;
 pub(crate) mod ops;
 pub mod rpc;
 pub mod tools;
+
+use crate::notifications::{
+    ANNOTATION_REQUEST_NOTIFICATION_METHOD, NotificationHub, SUBSCRIBE_ANNOTATION_REQUESTS_RPC,
+    build_annotation_added_notification, build_proposal_rejected_notification,
+};
 
 #[cfg(not(any(unix, windows)))]
 use crate::rpc::UNSUPPORTED_TRANSPORT_ERROR;
@@ -124,6 +130,8 @@ pub struct DaemonHandle {
     #[cfg(any(unix, windows))]
     shutdown: Arc<AtomicBool>,
     #[cfg(any(unix, windows))]
+    hub: Arc<NotificationHub>,
+    #[cfg(any(unix, windows))]
     join: Option<thread::JoinHandle<()>>,
 }
 
@@ -132,6 +140,7 @@ impl DaemonHandle {
         #[cfg(any(unix, windows))]
         {
             self.shutdown.store(true, Ordering::SeqCst);
+            self.hub.close_all();
             RpcListener::wake(&self.socket_path);
             if let Some(handle) = self.join.take() {
                 let _ = handle.join();
@@ -151,17 +160,20 @@ impl Drop for DaemonHandle {
 pub fn spawn_daemon(state: LoadedDaemonSession, socket_path: PathBuf) -> Result<DaemonHandle> {
     let listener = RpcListener::bind(&socket_path)?;
     let shared = Arc::new(Mutex::new(state));
+    let hub = Arc::new(NotificationHub::new());
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_loop = Arc::clone(&shutdown);
+    let hub_loop = Arc::clone(&hub);
     let socket_cleanup = socket_path.clone();
 
     let join = thread::spawn(move || {
-        serve_listener(listener, shared, shutdown_loop, &socket_cleanup);
+        serve_listener(listener, shared, hub_loop, shutdown_loop, &socket_cleanup);
     });
 
     Ok(DaemonHandle {
         socket_path,
         shutdown,
+        hub,
         join: Some(join),
     })
 }
@@ -175,8 +187,9 @@ pub fn spawn_daemon(_state: LoadedDaemonSession, _socket_path: PathBuf) -> Resul
 pub fn run_daemon_blocking(state: LoadedDaemonSession, socket_path: &Path) -> Result<()> {
     let listener = RpcListener::bind(socket_path)?;
     let shared = Arc::new(Mutex::new(state));
+    let hub = Arc::new(NotificationHub::new());
     let shutdown = Arc::new(AtomicBool::new(false));
-    serve_listener(listener, shared, shutdown, socket_path);
+    serve_listener(listener, shared, hub, shutdown, socket_path);
     RpcListener::cleanup(socket_path);
     Ok(())
 }
@@ -190,6 +203,7 @@ pub fn run_daemon_blocking(_state: LoadedDaemonSession, _socket_path: &Path) -> 
 fn serve_listener(
     listener: RpcListener,
     shared: Arc<Mutex<LoadedDaemonSession>>,
+    hub: Arc<NotificationHub>,
     shutdown: Arc<AtomicBool>,
     socket_path: &Path,
 ) {
@@ -207,18 +221,21 @@ fn serve_listener(
             break;
         }
         let state = Arc::clone(&shared);
+        let hub_conn = Arc::clone(&hub);
         let flag = Arc::clone(&shutdown);
         let sock = socket_path.to_path_buf();
         thread::spawn(move || {
-            let _ = handle_connection(stream, state, flag, &sock);
+            let _ = handle_connection(stream, state, hub_conn, flag, &sock);
         });
     }
+    hub.close_all();
 }
 
 #[cfg(any(unix, windows))]
 fn handle_connection(
     stream: RpcStream,
     shared: Arc<Mutex<LoadedDaemonSession>>,
+    hub: Arc<NotificationHub>,
     shutdown: Arc<AtomicBool>,
     socket_path: &Path,
 ) -> Result<()> {
@@ -227,12 +244,38 @@ fn handle_connection(
         if line.trim().is_empty() {
             continue;
         }
-        let response = handle_rpc_line(&line, &shared, &shutdown);
-        if let Some(resp) = response {
-            let encoded = serde_json::to_string(&resp)?;
-            writer.write_line(&encoded)?;
+        match handle_rpc_line(&line, &shared, &hub, &shutdown) {
+            RpcAction::None => {}
+            RpcAction::Respond(resp) => {
+                let encoded = serde_json::to_string(&resp)?;
+                writer.write_line(&encoded)?;
+            }
+            RpcAction::Subscribe {
+                response,
+                sub_id,
+                rx,
+            } => {
+                let encoded = serde_json::to_string(&response)?;
+                if let Err(err) = writer.write_line(&encoded) {
+                    hub.unsubscribe(sub_id);
+                    return Err(err);
+                }
+                // Connection transitions to push-only mode after acknowledging subscription.
+                drop(reader);
+                while let Ok(notification_line) = rx.recv() {
+                    if shutdown.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if writer.write_line(&notification_line).is_err() {
+                        break;
+                    }
+                }
+                hub.unsubscribe(sub_id);
+                return Ok(());
+            }
         }
         if shutdown.load(Ordering::SeqCst) {
+            hub.close_all();
             RpcListener::wake(socket_path);
             break;
         }
@@ -241,14 +284,26 @@ fn handle_connection(
 }
 
 #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
+enum RpcAction {
+    None,
+    Respond(RpcResponse),
+    Subscribe {
+        response: RpcResponse,
+        sub_id: u64,
+        rx: std::sync::mpsc::Receiver<String>,
+    },
+}
+
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 fn handle_rpc_line(
     line: &str,
     shared: &Arc<Mutex<LoadedDaemonSession>>,
+    hub: &Arc<NotificationHub>,
     shutdown: &Arc<AtomicBool>,
-) -> Option<RpcResponse> {
+) -> RpcAction {
     match serde_json::from_str::<RpcRequest>(line) {
-        Ok(req) => dispatch_rpc(req, shared, shutdown),
-        Err(err) => Some(RpcResponse::err(
+        Ok(req) => dispatch_rpc(req, shared, hub, shutdown),
+        Err(err) => RpcAction::Respond(RpcResponse::err(
             Value::Null,
             PARSE_ERROR,
             format!("JSON 解析エラー: {err}"),
@@ -261,11 +316,14 @@ fn handle_rpc_line(
 fn dispatch_rpc(
     req: RpcRequest,
     shared: &Arc<Mutex<LoadedDaemonSession>>,
+    hub: &Arc<NotificationHub>,
     shutdown: &Arc<AtomicBool>,
-) -> Option<RpcResponse> {
-    let id = req.id?;
+) -> RpcAction {
+    let Some(id) = req.id else {
+        return RpcAction::None;
+    };
     if req.jsonrpc != JSONRPC_VERSION {
-        return Some(RpcResponse::err(
+        return RpcAction::Respond(RpcResponse::err(
             id,
             INVALID_REQUEST,
             "jsonrpc は \"2.0\" である必要があります",
@@ -274,29 +332,59 @@ fn dispatch_rpc(
     }
     let params = req.params.unwrap_or_else(|| json!({}));
 
-    match req.method.as_str() {
+    if req.method == SUBSCRIBE_ANNOTATION_REQUESTS_RPC {
+        let (project_id, revision) = {
+            let guard = shared.lock().expect("daemon state lock");
+            (guard.project_id.clone(), guard.session.revision().number.0)
+        };
+        let Some((sub_id, rx)) = hub.subscribe() else {
+            return RpcAction::Respond(RpcResponse::err(
+                id,
+                INTERNAL_ERROR,
+                "meditord は終了処理中のため購読を開始できません",
+                None,
+            ));
+        };
+        return RpcAction::Subscribe {
+            response: RpcResponse::ok(
+                id,
+                json!({
+                    "subscribed": true,
+                    "subscription_id": sub_id,
+                    "method": ANNOTATION_REQUEST_NOTIFICATION_METHOD,
+                    "project_id": project_id,
+                    "revision": revision,
+                }),
+            ),
+            sub_id,
+            rx,
+        };
+    }
+
+    let response = match req.method.as_str() {
         "daemon.ping" => {
             let guard = shared.lock().expect("daemon state lock");
-            Some(RpcResponse::ok(
+            RpcResponse::ok(
                 id,
                 json!({
                     "ok": true,
                     "pid": std::process::id(),
                     "project_id": guard.project_id,
                     "revision": guard.session.revision().number.0,
+                    "annotation_subscribers": hub.subscriber_count(),
                 }),
-            ))
+            )
         }
         "daemon.shutdown" => {
             shutdown.store(true, Ordering::SeqCst);
-            Some(RpcResponse::ok(id, json!({ "ok": true })))
+            RpcResponse::ok(id, json!({ "ok": true }))
         }
         "daemon.policy.get" => {
             let guard = shared.lock().expect("daemon state lock");
-            Some(RpcResponse::ok(
+            RpcResponse::ok(
                 id,
                 serde_json::to_value(guard.policy).expect("policy serializes"),
-            ))
+            )
         }
         "daemon.policy.set" => {
             let mut guard = shared.lock().expect("daemon state lock");
@@ -309,18 +397,15 @@ fn dispatch_rpc(
             if let Some(v) = params.get("allow_transcription").and_then(Value::as_bool) {
                 guard.policy.allow_transcription = v;
             }
-            Some(RpcResponse::ok(
+            RpcResponse::ok(
                 id,
                 serde_json::to_value(guard.policy).expect("policy serializes"),
-            ))
+            )
         }
-        "mcp.tools.list" => Some(RpcResponse::ok(
-            id,
-            json!({ "tools": tools::tool_definitions() }),
-        )),
+        "mcp.tools.list" => RpcResponse::ok(id, json!({ "tools": tools::tool_definitions() })),
         "mcp.tools.call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
-                return Some(RpcResponse::err(
+                return RpcAction::Respond(RpcResponse::err(
                     id,
                     INVALID_PARAMS,
                     "mcp.tools.call には name が必須です",
@@ -333,10 +418,10 @@ fn dispatch_rpc(
                 .unwrap_or_else(|| json!({}));
             let mut guard = shared.lock().expect("daemon state lock");
             let output = guard.handle_mcp_tool_call(name, &arguments);
-            Some(RpcResponse::ok(
+            RpcResponse::ok(
                 id,
                 serde_json::to_value(output).expect("tool output serializes"),
-            ))
+            )
         }
         // Human-only review RPCs for the Phase 2 check UI; never exposed on MCP.
         "ui.render_audio_window" => {
@@ -344,7 +429,7 @@ fn dispatch_rpc(
                 params.get("start_us").and_then(Value::as_i64),
                 params.get("end_us").and_then(Value::as_i64),
             ) else {
-                return Some(RpcResponse::err(
+                return RpcAction::Respond(RpcResponse::err(
                     id,
                     INVALID_PARAMS,
                     "start_us と end_us が必須です",
@@ -358,7 +443,7 @@ fn dispatch_rpc(
             let timeline_us = project.timeline_duration_us(duration_us);
             let end_us = end_us.min(timeline_us);
             if start_us < 0 || start_us >= end_us {
-                return Some(RpcResponse::err(
+                return RpcAction::Respond(RpcResponse::err(
                     id,
                     INVALID_PARAMS,
                     "再生区間が空かタイムライン範囲外です",
@@ -366,7 +451,7 @@ fn dispatch_rpc(
                 ));
             }
             match media::render_playback_pcm(&project, duration_us, [start_us, end_us]) {
-                Ok(pcm) => Some(RpcResponse::ok(
+                Ok(pcm) => RpcResponse::ok(
                     id,
                     json!({
                         "start_us": start_us,
@@ -375,8 +460,8 @@ fn dispatch_rpc(
                         "channels": media::PLAYBACK_CHANNELS,
                         "pcm_s16le_base64": BASE64.encode(pcm),
                     }),
-                )),
-                Err(err) => Some(RpcResponse::err(id, INTERNAL_ERROR, err.to_string(), None)),
+                ),
+                Err(err) => RpcResponse::err(id, INTERNAL_ERROR, err.to_string(), None),
             }
         }
         "human.list_proposals" => {
@@ -402,18 +487,18 @@ fn dispatch_rpc(
                 .filter(|proposal| !only_open || proposal.status.is_open())
                 .map(|proposal| serialize_proposal_for_ui(proposal, guard.session.project(), clip))
                 .collect();
-            Some(RpcResponse::ok(
+            RpcResponse::ok(
                 id,
                 json!({
                     "revision": guard.session.revision().number.0,
                     "open_annotation_count": open_annotation_count,
                     "proposals": proposals,
                 }),
-            ))
+            )
         }
         "human.accept_proposal" => {
             let Some(pid) = params.get("proposal_id").and_then(Value::as_str) else {
-                return Some(RpcResponse::err(
+                return RpcAction::Respond(RpcResponse::err(
                     id,
                     INVALID_PARAMS,
                     "proposal_id が必須です",
@@ -424,7 +509,7 @@ fn dispatch_rpc(
             let res = HumanReviewController::new(&mut guard.session)
                 .accept_proposal(&ProposalId(pid.to_owned()));
             match res {
-                Ok(outcome) => Some(RpcResponse::ok(
+                Ok(outcome) => RpcResponse::ok(
                     id,
                     json!({
                         "proposal_id": outcome.proposal_id.0,
@@ -433,21 +518,21 @@ fn dispatch_rpc(
                         "resolved_annotations": outcome.resolved_annotations.iter().map(|a| a.0.clone()).collect::<Vec<_>>(),
                         "history_entry_id": outcome.history_entry_id,
                     }),
-                )),
+                ),
                 Err(err) => {
                     let tool_err = ToolError::from_proposal_error(err);
-                    Some(RpcResponse::err(
+                    RpcResponse::err(
                         id,
                         INTERNAL_ERROR,
                         tool_err.message,
                         Some(json!({ "code": tool_err.code, "details": tool_err.details })),
-                    ))
+                    )
                 }
             }
         }
         "human.reject_proposal" => {
             let Some(pid) = params.get("proposal_id").and_then(Value::as_str) else {
-                return Some(RpcResponse::err(
+                return RpcAction::Respond(RpcResponse::err(
                     id,
                     INVALID_PARAMS,
                     "proposal_id が必須です",
@@ -455,24 +540,42 @@ fn dispatch_rpc(
                 ));
             };
             let reason = params.get("reason").and_then(Value::as_str).unwrap_or("");
-            let mut guard = shared.lock().expect("daemon state lock");
-            match HumanReviewController::new(&mut guard.session)
-                .reject_proposal(&ProposalId(pid.to_owned()), reason)
-            {
-                Ok(prop) => Some(RpcResponse::ok(
-                    id,
-                    json!({ "proposal_id": prop.id.0, "status": prop.status }),
-                )),
-                Err(err) => {
-                    let tool_err = ToolError::from_proposal_error(err);
-                    Some(RpcResponse::err(
-                        id,
-                        INTERNAL_ERROR,
-                        tool_err.message,
-                        Some(json!({ "code": tool_err.code })),
-                    ))
+            let (response, notification) = {
+                let mut guard = shared.lock().expect("daemon state lock");
+                let project_id = guard.project_id.clone();
+                let current_revision = guard.session.revision().number.0;
+                match HumanReviewController::new(&mut guard.session)
+                    .reject_proposal(&ProposalId(pid.to_owned()), reason)
+                {
+                    Ok(prop) => {
+                        let notification = build_proposal_rejected_notification(
+                            &project_id,
+                            prop,
+                            reason,
+                            current_revision,
+                        );
+                        let resp = RpcResponse::ok(
+                            id,
+                            json!({ "proposal_id": prop.id.0, "status": prop.status }),
+                        );
+                        (resp, notification)
+                    }
+                    Err(err) => {
+                        let tool_err = ToolError::from_proposal_error(err);
+                        let resp = RpcResponse::err(
+                            id,
+                            INTERNAL_ERROR,
+                            tool_err.message,
+                            Some(json!({ "code": tool_err.code })),
+                        );
+                        (resp, None)
+                    }
                 }
+            };
+            if let Some(notification) = notification {
+                hub.publish(&notification);
             }
+            response
         }
         "human.add_annotation" => {
             let target: AnnotationTarget = match params
@@ -482,24 +585,36 @@ fn dispatch_rpc(
                 .and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()))
             {
                 Ok(t) => t,
-                Err(msg) => return Some(RpcResponse::err(id, INVALID_PARAMS, msg, None)),
+                Err(msg) => {
+                    return RpcAction::Respond(RpcResponse::err(id, INVALID_PARAMS, msg, None));
+                }
             };
             let comment = params.get("comment").and_then(Value::as_str).unwrap_or("");
             let attached_context = params
                 .get("attached_context")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let mut guard = shared.lock().expect("daemon state lock");
-            let mut ui = HumanReviewController::new(&mut guard.session);
-            let ann = ui.add_annotation(target, comment, attached_context);
-            Some(RpcResponse::ok(
-                id,
-                json!({
-                    "annotation_id": ann.id.0,
-                    "base_revision": ann.base_revision.0,
-                    "status": ann.status,
-                }),
-            ))
+            let (response, notification) = {
+                let mut guard = shared.lock().expect("daemon state lock");
+                let project_id = guard.project_id.clone();
+                let policy = guard.policy;
+                let current_revision = guard.session.revision().number.0;
+                let mut ui = HumanReviewController::new(&mut guard.session);
+                let ann = ui.add_annotation(target, comment, attached_context);
+                let notification =
+                    build_annotation_added_notification(&project_id, ann, current_revision, policy);
+                let resp = RpcResponse::ok(
+                    id,
+                    json!({
+                        "annotation_id": ann.id.0,
+                        "base_revision": ann.base_revision.0,
+                        "status": ann.status,
+                    }),
+                );
+                (resp, notification)
+            };
+            hub.publish(&notification);
+            response
         }
         "human.apply_direct_edit" => {
             let edit: Edit = match params
@@ -509,11 +624,13 @@ fn dispatch_rpc(
                 .and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()))
             {
                 Ok(e) => e,
-                Err(msg) => return Some(RpcResponse::err(id, INVALID_PARAMS, msg, None)),
+                Err(msg) => {
+                    return RpcAction::Respond(RpcResponse::err(id, INVALID_PARAMS, msg, None));
+                }
             };
             let mut guard = shared.lock().expect("daemon state lock");
             match HumanReviewController::new(&mut guard.session).apply_direct_edit(edit) {
-                Ok(Some((rev, _))) => Some(RpcResponse::ok(
+                Ok(Some((rev, _))) => RpcResponse::ok(
                     id,
                     json!({
                         "changed": true,
@@ -521,19 +638,16 @@ fn dispatch_rpc(
                         "state_digest": rev.state_digest.0,
                         "actor": "human",
                     }),
-                )),
-                Ok(None) => Some(RpcResponse::ok(
-                    id,
-                    json!({ "changed": false, "actor": "human" }),
-                )),
+                ),
+                Ok(None) => RpcResponse::ok(id, json!({ "changed": false, "actor": "human" })),
                 Err(err) => {
                     let tool_err = ToolError::from_proposal_error(err);
-                    Some(RpcResponse::err(
+                    RpcResponse::err(
                         id,
                         INTERNAL_ERROR,
                         tool_err.message,
                         Some(json!({ "code": tool_err.code })),
-                    ))
+                    )
                 }
             }
         }
@@ -545,17 +659,17 @@ fn dispatch_rpc(
                 .iter()
                 .map(serialize_export_job_for_ui)
                 .collect();
-            Some(RpcResponse::ok(
+            RpcResponse::ok(
                 id,
                 json!({
                     "revision": guard.session.revision().number.0,
                     "export_jobs": jobs,
                 }),
-            ))
+            )
         }
         "human.approve_export" => {
             let Some(job_id) = params.get("export_job_id").and_then(Value::as_str) else {
-                return Some(RpcResponse::err(
+                return RpcAction::Respond(RpcResponse::err(
                     id,
                     INVALID_PARAMS,
                     "export_job_id が必須です",
@@ -571,21 +685,21 @@ fn dispatch_rpc(
             match HumanReviewController::new(&mut guard.session)
                 .approve_export_job(&ExportJobId(job_id.to_owned()), output_override)
             {
-                Ok(job) => Some(RpcResponse::ok(id, serialize_export_job_for_ui(job))),
+                Ok(job) => RpcResponse::ok(id, serialize_export_job_for_ui(job)),
                 Err(err) => {
                     let tool_err = ToolError::from_proposal_error(err);
-                    Some(RpcResponse::err(
+                    RpcResponse::err(
                         id,
                         INTERNAL_ERROR,
                         tool_err.message,
                         Some(json!({ "code": tool_err.code })),
-                    ))
+                    )
                 }
             }
         }
         "human.reject_export" => {
             let Some(job_id) = params.get("export_job_id").and_then(Value::as_str) else {
-                return Some(RpcResponse::err(
+                return RpcAction::Respond(RpcResponse::err(
                     id,
                     INVALID_PARAMS,
                     "export_job_id が必須です",
@@ -597,25 +711,26 @@ fn dispatch_rpc(
             match HumanReviewController::new(&mut guard.session)
                 .reject_export_job(&ExportJobId(job_id.to_owned()), reason)
             {
-                Ok(job) => Some(RpcResponse::ok(id, serialize_export_job_for_ui(job))),
+                Ok(job) => RpcResponse::ok(id, serialize_export_job_for_ui(job)),
                 Err(err) => {
                     let tool_err = ToolError::from_proposal_error(err);
-                    Some(RpcResponse::err(
+                    RpcResponse::err(
                         id,
                         INTERNAL_ERROR,
                         tool_err.message,
                         Some(json!({ "code": tool_err.code })),
-                    ))
+                    )
                 }
             }
         }
-        other => Some(RpcResponse::err(
+        other => RpcResponse::err(
             id,
             METHOD_NOT_FOUND,
             format!("未対応のメソッドです: {other}"),
             None,
-        )),
-    }
+        ),
+    };
+    RpcAction::Respond(response)
 }
 
 pub fn validate_project_path(path: &Path) -> Result<()> {
