@@ -10,7 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "=1.0.105"
-base64 = "=0.22.1"
+base64 = "=0.23.1"
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
 meditor-core = { path = "../meditor-core" }
 meditord = { path = "../meditord" }

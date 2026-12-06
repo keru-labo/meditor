@@ -6,7 +6,7 @@ publish = false
 
 [dependencies]
 anyhow = "=1.0.105"
-base64 = "=0.22.1"
+base64 = "=0.23.1"
 meditor-core = { path = "../meditor-core" }
 regex = "=1.13.2"
 serde = { version = "=1.0.229", features = ["derive"] }
