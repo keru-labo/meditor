@@ -14,5 +14,8 @@ serde_json = { version = "=1.0.154", features = ["raw_value"] }
 [dev-dependencies]
 gherkin = "=0.16.0"
 hound = "=3.5.1"
+i-slint-backend-testing = "=1.15.1"
+meditor-ui = { path = "../meditor-ui" }
 regex = "=1.13.2"
+slint = { version = "=1.15.1", default-features = false, features = ["compat-1-2", "accessibility"] }
 tempfile = "=3.27.0"

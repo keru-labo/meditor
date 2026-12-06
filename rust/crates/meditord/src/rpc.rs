@@ -102,6 +102,25 @@ pub struct RpcResponse {
     pub error: Option<RpcError>,
 }
 
+/// JSON-RPC 2.0 notification (intentionally omits `id`).
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct RpcNotification {
+    pub jsonrpc: String,
+    pub method: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<Value>,
+}
+
+impl RpcNotification {
+    pub fn new(method: impl Into<String>, params: Value) -> Self {
+        Self {
+            jsonrpc: JSONRPC_VERSION.to_owned(),
+            method: method.into(),
+            params: Some(params),
+        }
+    }
+}
+
 impl RpcResponse {
     pub fn ok(id: Value, result: Value) -> Self {
         Self {
