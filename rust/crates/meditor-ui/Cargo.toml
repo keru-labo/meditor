@@ -14,8 +14,8 @@ base64 = "=0.22.1"
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
 meditor-core = { path = "../meditor-core" }
 meditord = { path = "../meditord" }
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = { version = "=1.0.154", features = ["raw_value"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.157", features = ["raw_value"] }
 slint = { version = "=1.15.1", default-features = false, features = ["backend-winit", "renderer-software", "compat-1-2", "accessibility"] }
 
 [target.'cfg(windows)'.dependencies]
