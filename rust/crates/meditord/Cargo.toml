@@ -9,8 +9,8 @@ anyhow = "=1.0.105"
 base64 = "=0.22.1"
 meditor-core = { path = "../meditor-core" }
 regex = "=1.13.2"
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = { version = "=1.0.154", features = ["raw_value"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.157", features = ["raw_value"] }
 tempfile = "=3.27.0"
 
 [target.'cfg(windows)'.dependencies]
